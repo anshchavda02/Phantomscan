@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ast
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
 import socket
 import ssl
@@ -237,6 +240,135 @@ def _parse_ports(spec: str) -> list[int]:
     return sorted(port for port in ports if 1 <= port <= 65535)
 
 
+def format_x509_name(rdns: Any) -> str:
+    """Format an X.509 RDN tuple/list or string into a clean, human-readable name."""
+    if not rdns:
+        return ""
+    if isinstance(rdns, str):
+        s = rdns.strip()
+        if s.startswith("(") and ("commonName" in s or "organizationName" in s):
+            try:
+                return format_x509_name(ast.literal_eval(s))
+            except Exception:
+                pass
+        return s
+    parts: dict[str, str] = {}
+    if isinstance(rdns, (list, tuple)):
+        for item in rdns:
+            if isinstance(item, (list, tuple)):
+                if len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], str):
+                    parts[item[0]] = item[1]
+                else:
+                    for sub in item:
+                        if isinstance(sub, (list, tuple)) and len(sub) == 2 and isinstance(sub[0], str):
+                            parts[sub[0]] = str(sub[1])
+    elif isinstance(rdns, dict):
+        parts = {str(k): str(v) for k, v in rdns.items()}
+
+    cn = parts.get("commonName") or parts.get("CN")
+    org = parts.get("organizationName") or parts.get("O")
+    country = parts.get("countryName") or parts.get("C")
+
+    components: list[str] = []
+    if org:
+        if cn and cn != org:
+            components.append(f"{org} ({cn})")
+        else:
+            components.append(org)
+    elif cn:
+        components.append(cn)
+
+    if country:
+        components.append(country)
+
+    if components:
+        return ", ".join(components)
+    if cn:
+        return cn
+    return str(rdns) if not isinstance(rdns, (list, tuple, dict)) else ""
+
+
+def extract_common_name(rdns: Any) -> str:
+    """Extract commonName or subject string from X.509 RDN structure."""
+    if not rdns:
+        return ""
+    if isinstance(rdns, str):
+        s = rdns.strip()
+        if s.startswith("(") and "commonName" in s:
+            try:
+                return extract_common_name(ast.literal_eval(s))
+            except Exception:
+                pass
+        return s
+    if isinstance(rdns, dict):
+        return str(rdns.get("commonName") or rdns.get("CN") or "")
+    if isinstance(rdns, (list, tuple)):
+        for item in rdns:
+            if isinstance(item, (list, tuple)):
+                if len(item) == 2 and item[0] in ("commonName", "CN"):
+                    return str(item[1])
+                for sub in item:
+                    if isinstance(sub, (list, tuple)) and len(sub) == 2 and sub[0] in ("commonName", "CN"):
+                        return str(sub[1])
+    return ""
+
+
+def extract_sans(raw_sans: Any) -> list[str]:
+    """Extract domain strings from SAN tuples/lists."""
+    if not raw_sans:
+        return []
+    if isinstance(raw_sans, str):
+        s = raw_sans.strip()
+        if (s.startswith("[") or s.startswith("(")) and ("DNS" in s or "," in s):
+            try:
+                return extract_sans(ast.literal_eval(s))
+            except Exception:
+                pass
+        return [p.strip() for p in s.split(",") if p.strip()]
+    sans: list[str] = []
+    if isinstance(raw_sans, (list, tuple)):
+        for item in raw_sans:
+            if isinstance(item, str):
+                sans.append(item)
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                sans.append(str(item[1]))
+            elif isinstance(item, dict):
+                v = item.get("value") or item.get("name") or item.get("dns")
+                if v:
+                    sans.append(str(v))
+    return sans
+
+
+def calculate_cert_expiry_days(date_val: Any) -> int:
+    """Calculate remaining validity days from certificate expiry date."""
+    if not date_val:
+        return 0
+    if isinstance(date_val, (int, float)):
+        return max(0, int((date_val - time.time()) / 86400))
+    if isinstance(date_val, str):
+        s = date_val.strip()
+        try:
+            sec = ssl.cert_time_to_seconds(s)
+            return max(0, int((sec - time.time()) / 86400))
+        except Exception:
+            pass
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0, (dt - datetime.now(timezone.utc)).days)
+        except Exception:
+            pass
+        try:
+            dt = parsedate_to_datetime(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0, (dt - datetime.now(timezone.utc)).days)
+        except Exception:
+            pass
+    return 0
+
+
 def _inspect_tls_blocking(host: str, port: int, timeout: float) -> dict[str, Any]:
     context = ssl.create_default_context()
     with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -245,23 +377,48 @@ def _inspect_tls_blocking(host: str, port: int, timeout: float) -> dict[str, Any
             cipher = tls.cipher()
             protocol = tls.version()
     not_after = cert.get("notAfter", "")
+    not_before = cert.get("notBefore", "")
     expired = False
+    expiry_days = calculate_cert_expiry_days(not_after)
     if not_after and isinstance(not_after, str):
-        parsed = ssl.cert_time_to_seconds(not_after)
-        expired = parsed < time.time()
+        try:
+            parsed = ssl.cert_time_to_seconds(not_after)
+            expired = parsed < time.time()
+        except Exception:
+            pass
     grade = _tls_grade(protocol, cipher[0] if cipher else "", expired)
+
+    raw_issuer = cert.get("issuer", [])
+    raw_subject = cert.get("subject", [])
+    raw_sans = cert.get("subjectAltName", [])
+
+    formatted_issuer = format_x509_name(raw_issuer)
+    formatted_subject = extract_common_name(raw_subject) or format_x509_name(raw_subject)
+    extracted_sans = extract_sans(raw_sans)
+
     return {
         "host": host,
         "port": port,
         "protocol": protocol,
         "cipher": cipher[0] if cipher else "",
         "cipher_bits": cipher[2] if cipher else None,
-        "subject": cert.get("subject", []),
-        "issuer": cert.get("issuer", []),
-        "not_before": cert.get("notBefore", ""),
+        "subject": formatted_subject,
+        "common_name": formatted_subject,
+        "cert_subject": formatted_subject,
+        "raw_subject": raw_subject,
+        "issuer": formatted_issuer,
+        "cert_issuer": formatted_issuer,
+        "raw_issuer": raw_issuer,
+        "not_before": not_before,
         "not_after": not_after,
-        "san": cert.get("subjectAltName", []),
+        "valid_until": not_after,
+        "san": extracted_sans,
+        "sans": extracted_sans,
+        "cert_sans": extracted_sans,
+        "raw_san": raw_sans,
         "expired": expired,
+        "days_remaining": expiry_days,
+        "expiry_days": expiry_days,
         "grade": grade,
     }
 

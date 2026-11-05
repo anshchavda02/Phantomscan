@@ -71,6 +71,9 @@ def gate_finding(
 
     # ── Check 3: valid confidence value ───────────────────────────────────
     confidence = str(candidate.get("confidence", "")).lower()
+    if confidence == "confirmed":
+        confidence = "high"
+        candidate["status"] = "confirmed"
     if confidence not in _VALID_CONFIDENCES:
         _reject(
             candidate, fp_log,

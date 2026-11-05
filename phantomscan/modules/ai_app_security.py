@@ -1727,6 +1727,7 @@ class HybridScanCoordinator:
         for sf in source_findings:
             if sf.get("title", "") in bb_titles:
                 sf["confidence"] = "confirmed"
+                sf["status"] = "confirmed"
                 sf["evidence"] = (
                     sf.get("evidence", "") +
                     "\n[CONFIRMED] Same secret found in both live JS bundle "

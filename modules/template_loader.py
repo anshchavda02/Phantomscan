@@ -184,17 +184,22 @@ class TemplateLoader:
             return []
 
         templates: list[Template] = []
+        seen_ids: set[str] = set()
         for yaml_file in dir_path.rglob("*.yaml"):
             try:
                 tmpl = self.load_template(yaml_file)
-                templates.append(tmpl)
+                if tmpl.id not in seen_ids:
+                    seen_ids.add(tmpl.id)
+                    templates.append(tmpl)
             except Exception as e:
                 logger.warning("Failed to load template %s: %s", yaml_file, e)
 
         for yml_file in dir_path.rglob("*.yml"):
             try:
                 tmpl = self.load_template(yml_file)
-                templates.append(tmpl)
+                if tmpl.id not in seen_ids:
+                    seen_ids.add(tmpl.id)
+                    templates.append(tmpl)
             except Exception as e:
                 logger.warning("Failed to load template %s: %s", yml_file, e)
 

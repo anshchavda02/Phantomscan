@@ -45,7 +45,8 @@
         <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border);">
             <div style="font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-tertiary); margin-bottom: 4px;">Subject Alternative Names</div>
             <div style="display: flex; flex-wrap: wrap; gap: 3px;">
-                {% for name in sans_list[:6] %}
+                {% for item in sans_list[:6] %}
+                {% set name = item[1] if (item is sequence and item is not string and item | length == 2) else item %}
                 <span class="pill" style="font-size: 9px; font-family: 'JetBrains Mono', monospace; padding: 2px 6px;">{{ name }}</span>
                 {% endfor %}
                 {% if sans_list | length > 6 %}

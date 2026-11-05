@@ -73,6 +73,9 @@ paper = [
 [project.scripts]
 phantomscan = "phantomscan:main"
 
+[tool.setuptools]
+py-modules = ["phantomscan"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["phantomscan*", "modules*"]

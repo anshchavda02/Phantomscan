@@ -11,6 +11,12 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from phantomscan import __version__
+from phantomscan.scanners import (
+    calculate_cert_expiry_days,
+    extract_common_name,
+    extract_sans,
+    format_x509_name,
+)
 
 from phantomscan.sarif_exporter import (
     generate_sarif_report as generate_sarif_report,
@@ -345,13 +351,29 @@ def parse_intel(observations: list[dict]) -> IntelligenceData:
     for p in ssl_val.get("protocols", []):
         if isinstance(p, str):
             ssl_protos[p] = True
+
+    raw_issuer = ssl_val.get("cert_issuer") or ssl_val.get("issuer", "")
+    formatted_issuer = format_x509_name(raw_issuer)
+
+    raw_subject = ssl_val.get("cert_subject") or ssl_val.get("common_name") or ssl_val.get("subject", "")
+    formatted_subject = extract_common_name(raw_subject) or format_x509_name(raw_subject)
+
+    raw_sans = ssl_val.get("cert_sans") or ssl_val.get("sans") or ssl_val.get("san", [])
+    extracted_sans = extract_sans(raw_sans)
+
+    not_after = str(ssl_val.get("not_after") or ssl_val.get("notAfter") or ssl_val.get("valid_until", "") or "")
+    expiry_days = ssl_val.get("days_remaining") or ssl_val.get("expiry_days", 0)
+    if not expiry_days and not_after:
+        expiry_days = calculate_cert_expiry_days(not_after)
+
     ssl = SSLResult(
         grade=ssl_val.get("grade", obs.get("ssl_grade", "N/A")),
-        expiry_days=ssl_val.get("days_remaining") or ssl_val.get("expiry_days", 0),
-        common_name=ssl_val.get("cert_subject") or ssl_val.get("common_name") or ssl_val.get("subject", ""),
-        sans=ssl_val.get("cert_sans") or ssl_val.get("sans", []),
-        issuer=ssl_val.get("cert_issuer") or ssl_val.get("issuer", ""),
+        expiry_days=int(expiry_days or 0),
+        common_name=formatted_subject,
+        sans=extracted_sans,
+        issuer=formatted_issuer,
         protocols=ssl_protos,
+        valid_until=not_after,
     )
     
     # 6. Tech

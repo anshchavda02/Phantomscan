@@ -83,6 +83,8 @@ def probe_target_via_proxy(target_url: str, proxy_url: str, timeout: float = 3.5
             "https": proxy_url,
         })
         opener = urllib.request.build_opener(proxy_handler)
+        if not target_url.startswith(("http://", "https://")):
+            target_url = f"http://{target_url.strip()}"
         req = urllib.request.Request(
             target_url,
             headers={

@@ -419,4 +419,124 @@ async def test_csrf_detector_safe_methods_and_navigation_forms_not_flagged():
     assert "safe per RFC 7231" in fp_log[0]["gate_rejection_reason"]
 
 
+def test_finding_gate_handles_confirmed_confidence():
+    """Verify FindingGate normalizes confidence='confirmed' to 'high' and sets status='confirmed'."""
+    from phantomscan.modules.finding_gate import gate_finding
+
+    candidate = {
+        "title": "Dual Confirmed Secret Leak",
+        "severity": "high",
+        "confidence": "confirmed",
+        "evidence": "Present in live bundle and source code",
+        "verification_method": "active_confirmation",
+    }
+    result = gate_finding(candidate)
+    assert result is not None
+    assert result["confidence"] == "high"
+    assert result["status"] == "confirmed"
+
+
+def test_proxy_detector_handles_bare_target_url(monkeypatch):
+    """Verify probe_target_via_proxy handles bare URLs without raising ValueError."""
+    from phantomscan.proxy_detector import probe_target_via_proxy
+
+    # Should not throw ValueError: unknown url type: 'example.com'
+    # Will fail connection attempt safely and return False
+    assert probe_target_via_proxy("example.com", "http://127.0.0.1:9", timeout=0.1) is False
+
+
+def test_template_loader_deduplicates_duplicate_template_ids(tmp_path):
+    """Verify TemplateLoader.load_directory ensures unique template IDs."""
+    from modules.template_loader import TemplateLoader
+
+    t1 = tmp_path / "t1.yaml"
+    t2 = tmp_path / "t2.yaml"
+    content = (
+        "id: test-dup-id\n"
+        "info:\n"
+        "  name: Test Duplicate\n"
+        "  severity: high\n"
+        "requests:\n"
+        "  - method: GET\n"
+        "    path:\n"
+        "      - '{{BaseURL}}/'\n"
+        "    matchers:\n"
+        "      - type: status\n"
+        "        status:\n"
+        "          - 200\n"
+    )
+    t1.write_text(content, encoding="utf-8")
+    t2.write_text(content, encoding="utf-8")
+
+    loader = TemplateLoader()
+    templates = loader.load_directory(tmp_path)
+    assert len(templates) == 1
+    assert templates[0].id == "test-dup-id"
+
+def test_ssl_tls_formatting_and_extraction():
+    """Verify that raw X.509 RDN tuples and SAN lists are cleanly parsed into readable strings."""
+    from phantomscan.scanners import (
+        format_x509_name,
+        extract_common_name,
+        extract_sans,
+        calculate_cert_expiry_days,
+    )
+
+    raw_issuer = (
+        (('countryName', 'US'),),
+        (('organizationName', 'Google Trust Services'),),
+        (('commonName', 'WE2'),),
+    )
+    raw_subject = ((('commonName', '*.google.com'),),)
+    raw_sans = (('DNS', '*.google.com'), ('DNS', '*.appengine.google.com'), ('DNS', 'google.com'))
+
+    assert format_x509_name(raw_issuer) == "Google Trust Services (WE2), US"
+    assert extract_common_name(raw_subject) == "*.google.com"
+    assert extract_sans(raw_sans) == ["*.google.com", "*.appengine.google.com", "google.com"]
+
+    # Stringified tuple syntax handling
+    assert format_x509_name(str(raw_issuer)) == "Google Trust Services (WE2), US"
+    assert extract_common_name(str(raw_subject)) == "*.google.com"
+    assert extract_sans(str(raw_sans)) == ["*.google.com", "*.appengine.google.com", "google.com"]
+
+    # Single org, no CN
+    org_only = ((('organizationName', 'My Company Inc'),), (('countryName', 'CA'),))
+    assert format_x509_name(org_only) == "My Company Inc, CA"
+
+    # Days remaining calculation
+    days = calculate_cert_expiry_days("Dec 21 18:38:32 2026 GMT")
+    assert days > 0
+
+
+def test_parse_intel_ssl_clean_normalization():
+    """Verify parse_intel normalizes raw nested TLS inspection tuples for report generation."""
+    from phantomscan.reporting import parse_intel
+
+    obs = [
+        {
+            "name": "tls_inspection",
+            "value": {
+                "host": "google.com",
+                "protocol": "TLSv1.3",
+                "grade": "A",
+                "issuer": (
+                    (('countryName', 'US'),),
+                    (('organizationName', 'Google Trust Services'),),
+                    (('commonName', 'WE2'),),
+                ),
+                "subject": ((('commonName', '*.google.com'),),),
+                "san": (('DNS', '*.google.com'), ('DNS', 'google.com')),
+                "not_after": "Dec 21 18:38:32 2026 GMT",
+            },
+        }
+    ]
+
+    intel = parse_intel(obs)
+    assert intel.ssl is not None
+    assert intel.ssl.issuer == "Google Trust Services (WE2), US"
+    assert intel.ssl.common_name == "*.google.com"
+    assert intel.ssl.sans == ["*.google.com", "google.com"]
+    assert intel.ssl.expiry_days > 0
+    assert intel.ssl.valid_until == "Dec 21 18:38:32 2026 GMT"
+    assert intel.ssl.protocols.get("TLSv1.3") is True
 

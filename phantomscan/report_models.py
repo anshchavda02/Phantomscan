@@ -82,6 +82,7 @@ class SSLResult:
     ocsp: bool = False
     http2: bool = False
     http3: bool = False
+    valid_until: str = ""
 
 @dataclass
 class Technology:

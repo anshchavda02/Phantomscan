@@ -40,9 +40,9 @@ def calibrate_confidence(finding: dict[str, Any] | Any, context: dict[str, Any] 
         if "secret" not in str(d.get("category", "")).lower():
             conf = "MEDIUM"
             if is_obj:
-                setattr(finding, "confidence", "MEDIUM")
+                setattr(finding, "confidence", "medium")
             else:
-                d["confidence"] = "MEDIUM"
+                d["confidence"] = "medium"
 
     # Critical/High findings require HIGH confidence per FindingGate rule 6
     if sev in ("CRITICAL", "HIGH") and conf != "HIGH":
