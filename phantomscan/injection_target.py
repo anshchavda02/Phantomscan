@@ -98,12 +98,20 @@ def extract_injection_targets(
         name = obs.get("name", "") if isinstance(obs, dict) else getattr(obs, "name", "")
         val = obs.get("value", "") if isinstance(obs, dict) else getattr(obs, "value", "")
 
-        # 2. Parameterized and Discovered URLs from Crawler / HTTP headers
-        if name in ("parameterized_urls", "discovered_urls", "http_url") and isinstance(
-            val, (str, list)
-        ):
+        # 2. Parameterized and Discovered URLs from Crawler / Browser / HTTP headers
+        if name in (
+            "parameterized_urls",
+            "discovered_urls",
+            "http_url",
+            "browser_discovered_urls",
+            "discovered_api_routes",
+        ) and isinstance(val, (str, list)):
             url_list = [val] if isinstance(val, str) else val
             for u in url_list:
+                if isinstance(u, dict):
+                    u = str(u.get("url", ""))
+                if isinstance(u, str) and not u.startswith("http") and u.startswith("/"):
+                    u = urljoin(clean_base + "/", u.lstrip("/"))
                 if isinstance(u, str) and u.startswith("http") and "?" in u:
                     parsed = urlparse(u)
                     clean_url = urlunparse(parsed._replace(query=""))
@@ -127,7 +135,7 @@ def extract_injection_targets(
                 if isinstance(form, dict):
                     action = form.get("action", clean_base)
                     method = form.get("method", "POST").upper()
-                    fields = form.get("fields", [])
+                    fields = form.get("fields") or form.get("inputs") or []
                 elif hasattr(form, "action"):
                     action = getattr(form, "action", clean_base)
                     method = getattr(form, "method", "POST").upper()

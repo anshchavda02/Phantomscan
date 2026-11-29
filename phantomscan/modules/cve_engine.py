@@ -70,7 +70,7 @@ class CVEEngineScanner:
             if norm_v and norm_p and clean_ver and combo not in seen_combos:
                 seen_combos.add(combo)
                 techs_to_check.append(TechnologyVersion(
-                    vendor=norm_v, product=norm_p, version=clean_ver, evidence_methods=max(count, 2)
+                    vendor=norm_v, product=norm_p, version=clean_ver, evidence_methods=count
                 ))
 
         for obs in observations:
@@ -83,7 +83,7 @@ class CVEEngineScanner:
                     v = str(val.get("vendor", val.get("name", ""))).strip()
                     p = str(val.get("product", val.get("name", ""))).strip()
                     ver = str(val.get("version", "")).strip()
-                    ev_count = int(val.get("evidence_count", val.get("evidence_methods", 2)))
+                    ev_count = int(val.get("evidence_count", val.get("evidence_methods", 1)))
                     _add_tech(v, p, ver, ev_count)
                 elif isinstance(val, list):
                     for item in val:
@@ -91,9 +91,10 @@ class CVEEngineScanner:
                             v = str(item.get("vendor", item.get("name", ""))).strip()
                             p = str(item.get("product", item.get("name", ""))).strip()
                             ver = str(item.get("version", "")).strip()
-                            ev_count = int(item.get("evidence_count", item.get("evidence_methods", 2)))
+                            ev_count = int(item.get("evidence_count", item.get("evidence_methods", 1)))
                             _add_tech(v, p, ver, ev_count)
 
+        cvss_min = float(kwargs.get("cvss_min", 0.0) or 0.0)
         for tech in techs_to_check[:10]:
             try:
                 cve_findings = await self.engine.lookup_cves(
@@ -102,7 +103,12 @@ class CVEEngineScanner:
                     target_host=host,
                 )
                 for f in cve_findings:
-                    findings.append(f.to_dict() if hasattr(f, "to_dict") else f)
+                    f_dict = f.to_dict() if hasattr(f, "to_dict") else f
+                    if cvss_min > 0:
+                        score_val = f_dict.get("cvss_score") or f_dict.get("cvss")
+                        if isinstance(score_val, (int, float)) and float(score_val) < cvss_min:
+                            continue
+                    findings.append(f_dict)
             except Exception as exc:
                 logger.debug("CVE lookup for %s %s failed: %s", tech.vendor, tech.product, exc)
 

@@ -381,6 +381,13 @@ while ($true) {
         } elseif ($useAdvanced -or ($scanProfile -eq "advanced")) {
             $localArgs += "--show-medium"
         }
+        $provideAuth = Read-YesNo "Provide authentication cookie/token for local app" $false
+        if ($provideAuth) {
+            $authCookie = Read-Host "Enter Auth Cookie (optional, press Enter to skip)"
+            if (-not [string]::IsNullOrWhiteSpace($authCookie)) { $localArgs += @("--auth-cookie", $authCookie) }
+            $authToken = Read-Host "Enter Auth Bearer Token (optional, press Enter to skip)"
+            if (-not [string]::IsNullOrWhiteSpace($authToken)) { $localArgs += @("--auth-token", $authToken) }
+        }
         $openHtml = Read-YesNo "Open HTML report in browser after scan" $true
         $requestPdf = Read-YesNo "Generate publication-grade PDF report" $true
         $openPdf = if ($requestPdf) { Read-YesNo "Open PDF report after scan" $false } else { $false }
@@ -543,12 +550,14 @@ while ($true) {
 
     if ($mode -eq "17") {
         Write-Host "Select Test Suite:" -ForegroundColor White
-        Write-Host "  1. Full test suite (460+ unit & integration tests)"
-        Write-Host "  2. False positive regression tests (160+ regression checks)"
+        Write-Host "  1. Full test suite (528+ unit & integration tests)"
+        Write-Host "  2. False positive regression tests"
         Write-Host "  3. Polyglot engine integration tests (Go, Rust, Node)"
         Write-Host "  4. Python regression verification script (live network validation)"
-        Write-Host "  5. Hardened engine test suite (tests/test_engine_hardening.py - 33 tests)"
-        $tChoice = Read-Choice "Choose test suite" @("1", "2", "3", "4", "5") "1"
+        Write-Host "  5. Hardened engine test suite (tests/test_engine_hardening.py)"
+        Write-Host "  6. Audit fixes & capability upgrades suite (test_audit_fixes_and_enhancements.py)"
+        Write-Host "  7. Node.js browser engine unit tests"
+        $tChoice = Read-Choice "Choose test suite" @("1", "2", "3", "4", "5", "6", "7") "1"
         switch ($tChoice) {
             "1" {
                 Write-Host "Running pytest across all test suites..." -ForegroundColor Cyan
@@ -571,20 +580,33 @@ while ($true) {
                 Write-Host "Running hardened engine tests..." -ForegroundColor Cyan
                 & $Python -m pytest tests/test_engine_hardening.py -v --tb=short
             }
+            "6" {
+                Write-Host "Running audit fixes & enhancements regression suite..." -ForegroundColor Cyan
+                & $Python -m pytest tests/python/test_audit_fixes_and_enhancements.py -v --tb=short
+            }
+            "7" {
+                Write-Host "Running Node.js browser engine tests..." -ForegroundColor Cyan
+                Push-Location (Join-Path $Root "engines\node")
+                try { node --test browser_engine.test.js } finally { Pop-Location }
+            }
         }
         Wait-UserReturn
         continue
     }
 
     if ($mode -eq "20") {
-        Write-Host "Select Specialized Security Analyzer:" -ForegroundColor White
+        Write-Host "Select Specialized Security Suite or Modules:" -ForegroundColor White
         Write-Host "  1. SSL/TLS Certificate & Cipher Analyzer   (--modules ssl_analyzer)"
-        Write-Host "  2. CORS Misconfiguration Engine             (--modules cors_analyzer)"
-        Write-Host "  3. Information Disclosure & Traces Hunter   (--modules info_disclosure)"
+        Write-Host "  2. CORS Misconfiguration Engine            (--modules cors_analyzer)"
+        Write-Host "  3. Information Disclosure & Traces Hunter  (--modules info_disclosure)"
         Write-Host "  4. Cookie Security & Flags Analyzer        (--modules cookie_analyzer)"
         Write-Host "  5. Known Vulnerabilities (CVE) Engine      (--modules cve_engine)"
-        Write-Host "  6. Run ALL 5 Specialized Analyzers         (--modules ssl_analyzer,cors_analyzer,info_disclosure,cookie_analyzer,cve_engine)"
-        $modChoice = Read-Choice "Choose module" @("1", "2", "3", "4", "5", "6") "6"
+        Write-Host "  6. ALL 5 Specialized Passive/Config Suites (ssl, cors, info, cookies, cve)"
+        Write-Host "  7. Injection & RCE Suite                   (sqli, xss, ssti, path_traversal, oob)"
+        Write-Host "  8. API & Auth Suite                        (jwt_oauth, idor, graphql, websocket, ssrf, race)"
+        Write-Host "  9. AI & Supply Chain Suite                 (ai_app_security, supply_chain, dep_confusion)"
+        Write-Host " 10. Custom comma-separated modules..."
+        $modChoice = Read-Choice "Choose suite/module" @("1", "2", "3", "4", "5", "6", "7", "8", "9", "10") "6"
         $selectedMods = switch ($modChoice) {
             "1" { "ssl_analyzer" }
             "2" { "cors_analyzer" }
@@ -592,10 +614,21 @@ while ($true) {
             "4" { "cookie_analyzer" }
             "5" { "cve_engine" }
             "6" { "ssl_analyzer,cors_analyzer,info_disclosure,cookie_analyzer,cve_engine" }
+            "7" { "sqli_detector,xss_scanner,ssti_detector,path_traversal,oob_detector" }
+            "8" { "jwt_oauth,idor,graphql,websocket,ssrf,race_condition,cors_analyzer" }
+            "9" { "ai_app_security,supply_chain,dep_confusion" }
+            "10" { Read-Host "Enter comma-separated module names" }
         }
         $target = Read-Host "Target domain or URL (e.g. https://example.com)"
-        if (-not [string]::IsNullOrWhiteSpace($target)) {
+        if (-not [string]::IsNullOrWhiteSpace($target) -and -not [string]::IsNullOrWhiteSpace($selectedMods)) {
             $modArgs = @("--target", $target, "--modules", $selectedMods, "--show-all")
+            $provideAuth = Read-YesNo "Provide authentication cookie/token" $false
+            if ($provideAuth) {
+                $authCookie = Read-Host "Enter Auth Cookie (optional, press Enter to skip)"
+                if (-not [string]::IsNullOrWhiteSpace($authCookie)) { $modArgs += @("--auth-cookie", $authCookie) }
+                $authToken = Read-Host "Enter Auth Bearer Token (optional, press Enter to skip)"
+                if (-not [string]::IsNullOrWhiteSpace($authToken)) { $modArgs += @("--auth-token", $authToken) }
+            }
             $openHtml = Read-YesNo "Open HTML report in browser after scan" $true
             $requestPdf = Read-YesNo "Generate publication-grade PDF report" $true
             $openPdf = if ($requestPdf) { Read-YesNo "Open PDF report after scan" $false } else { $false }
@@ -704,9 +737,8 @@ while ($true) {
         }
     }
 
-    $showJsonInWindow = Read-YesNo "Print JSON in this window" $false
+    $showJsonInWindow = Read-YesNo "Print JSON to console when complete" $false
     $openHtml = Read-YesNo "Open HTML report in browser after scan" $true
-    $saveJson = Read-YesNo "Save JSON report" $true
     $requestPdf = Read-YesNo "Generate publication-grade PDF report" $true
     $openPdf = if ($requestPdf) { Read-YesNo "Open PDF report after scan" $false } else { $false }
     $requestSarif = Read-YesNo "Generate OASIS SARIF v2.1.0 report (GitHub Code Scanning / CI/CD)" $false
@@ -745,7 +777,7 @@ while ($true) {
             }
         }    
 
-        if ($profile -eq "deep" -or $profile -eq "deepscan" -or $profile -eq "advanced" -or $profile -eq "monitor") {
+        if ($profile -in @("full", "api", "owasp", "bug-bounty", "advanced", "deep", "deepscan", "monitor")) {
             $provideAuth = Read-YesNo "Provide authentication for stateful/authenticated scanning" $false
             if ($provideAuth) {
                 $authCookie = Read-Host "Enter Auth Cookie (e.g. session=abc123...)"
@@ -753,15 +785,21 @@ while ($true) {
                     $scanArgs += "--auth-cookie"
                     $scanArgs += $authCookie
                 }
-                $authToken = Read-Host "Enter Auth Token (e.g. eyJhbGci...)"
+                $authToken = Read-Host "Enter Auth Bearer Token (e.g. eyJhbGci...)"
                 if (-not [string]::IsNullOrWhiteSpace($authToken)) {
                     $scanArgs += "--auth-token"
                     $scanArgs += $authToken
                 }
             }
+            if ($profile -in @("advanced", "deep", "deepscan", "full")) {
+                $hybridSource = Read-Host "Optional local source code path for hybrid SAST/secrets/deps check (Enter to skip)"
+                if (-not [string]::IsNullOrWhiteSpace($hybridSource)) {
+                    $scanArgs += @("--source-path", $hybridSource, "--check-slopsquatting")
+                }
+            }
         }
 
-        if ($profile -eq "deep" -or $profile -eq "deepscan" -or $profile -eq "advanced") {
+        if ($profile -in @("full", "api", "owasp", "bug-bounty", "advanced", "deep", "deepscan")) {
             $useProxy = Read-YesNo "Enable Smart Auto-Proxy / VPN Rerouting (Burp Suite, Clash, V2Ray, Tor)" $true
             if ($useProxy) {
                 $customProxy = Read-Host "Enter custom upstream proxy URL if any (or press Enter for Auto-Detect)"
@@ -811,9 +849,6 @@ while ($true) {
     }
     if ($debugLogging) {
         $scanArgs += "--debug"
-    }
-    if (-not $saveJson) {
-        Write-Host "JSON report will not be saved." -ForegroundColor Yellow
     }
 
     Write-Host ""

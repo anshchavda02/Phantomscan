@@ -101,19 +101,25 @@ async def test_oauth_redirect_uri_bypass():
 async def test_idor_object_id_detection():
     """Detect candidate numeric and UUID object IDs in URLs."""
     mock_http = MagicMock(spec=RobustHTTPClient)
-    mock_http.get = AsyncMock(
-        return_value=HTTPResult(
-            url="https://example.com/api/orders/1002",
+
+    async def mock_get(url: str, **kwargs):
+        if "/1001" in url:
+            body = b'{"order_id": 1001, "email": "alice@example.com", "total": 120.00}'
+        else:
+            body = b'{"order_id": 1002, "email": "victim@example.com", "total": 450.00}'
+        return HTTPResult(
+            url=url,
             status=200,
             headers={"content-type": "application/json"},
             cookies={},
-            body=b'{"order_id": 1002, "email": "victim@example.com", "total": 450.00}',
+            body=body,
             raw_set_cookies=[],
             redirect_chain=[],
             response_time_ms=30,
             content_type="application/json",
         )
-    )
+
+    mock_http.get = AsyncMock(side_effect=mock_get)
 
     detector = IDORDetector(http=mock_http)
     findings = await detector.run(

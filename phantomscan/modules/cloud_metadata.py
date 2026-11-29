@@ -129,10 +129,12 @@ class CloudMetadataDetector:
                 try:
                     resp = await self.http.get(bucket_url, retries=1)
                     body = resp.text()
-                    if resp.status == 200 and (
+                    ct = str((getattr(resp, "headers", {}) or {}).get("content-type", "")).lower()
+                    is_html = "text/html" in ct or "<html" in body[:500].lower() or "<!doctype" in body[:500].lower()
+                    if resp.status == 200 and not is_html and (
                         "<ListBucketResult" in body
                         or "<ListAllMyBucketsResult" in body
-                        or "Contents" in body
+                        or ("<Contents>" in body and ("<Key>" in body or "<Name>" in body))
                     ):
                         findings.append({
                             "id": "CLOUD-BUCKET-PUBLIC",

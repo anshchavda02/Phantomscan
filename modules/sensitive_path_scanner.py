@@ -15,6 +15,46 @@ from modules.response_validator import ResponseContentValidator
 logger = logging.getLogger(__name__)
 
 
+def _should_suppress_403(
+    path: str,
+    catch_all: CatchAllResult | None,
+    body: str,
+    status: int,
+    headers: Any,
+) -> bool:
+    """Return True when an HTTP 403 does not represent an exposed origin path."""
+    if getattr(catch_all, "is_wildcard_403", False):
+        return True
+    if path in {"/.htaccess", "/.htpasswd", "/.htgroups"}:
+        return True
+    try:
+        from phantomscan.modules.waf_detector import BLOCK_PAGE_SIGNATURES, classify_waf_response
+
+        headers_dict = dict(headers) if isinstance(headers, dict) else {}
+        lowered_hdrs = {str(k).lower(): str(v).lower() for k, v in headers_dict.items()}
+        lower_body = body.lower()
+        if classify_waf_response(body, status, headers_dict) is not None:
+            return True
+        if any(sig.lower() in lower_body for sig in BLOCK_PAGE_SIGNATURES):
+            return True
+        if (
+            lowered_hdrs.get("cf-mitigated")
+            or "x-amzn-waf-action" in lowered_hdrs
+            or "x-sucuri-id" in lowered_hdrs
+            or (
+                ("cloudflare" in lowered_hdrs.get("server", "") or "cf-ray" in lowered_hdrs)
+                and any(
+                    marker in lower_body
+                    for marker in ("cloudflare", "attention required", "cf-error", "sorry, you have been blocked", "just a moment", "ray id")
+                )
+            )
+        ):
+            return True
+    except Exception:
+        return False
+    return False
+
+
 @dataclass
 class VerifyResult:
     confirmed: bool
@@ -46,28 +86,28 @@ class SensitivePathScanner:
             "verify_type": "contains_any",
         },
 
-        # Environment files — body must have KEY=VALUE
+        # Environment files — body must have line-anchored KEY=VALUE
         {
             "path": "/.env",
             "severity": "Critical",
             "verify_body": [
-                r"[A-Z_]+=.+",  # env var pattern
-                "DB_PASSWORD", "API_KEY", "SECRET",
-                "DATABASE_URL", "APP_KEY",
+                r"^[A-Z][A-Z0-9_]{1,}=[^\r\n]+",  # line-anchored env var pattern
+                "DB_PASSWORD=", "API_KEY=", "SECRET_KEY=",
+                "DATABASE_URL=", "APP_KEY=",
             ],
             "verify_type": "contains_any",
-            "false_positive_note": "Must contain KEY=VALUE env var format. HTML = false positive.",
+            "false_positive_note": "Must contain line-anchored KEY=VALUE env var format. HTML = false positive.",
         },
         {
             "path": "/.env.local",
             "severity": "Critical",
-            "verify_body": [r"[A-Z_]+=.+"],
+            "verify_body": [r"^[A-Z][A-Z0-9_]{1,}=[^\r\n]+"],
             "verify_type": "contains_any",
         },
         {
             "path": "/.env.production",
             "severity": "Critical",
-            "verify_body": [r"[A-Z_]+=.+"],
+            "verify_body": [r"^[A-Z][A-Z0-9_]{1,}=[^\r\n]+"],
             "verify_type": "contains_any",
         },
 
@@ -428,17 +468,31 @@ class SensitivePathScanner:
 
                     status = getattr(response, "status", getattr(response, "status_code", 0))
 
+                    # Extract body, headers, content_type, and body_len upfront so 403 WAF detection shares them
+                    if hasattr(response, "body") and isinstance(response.body, bytes):
+                        body_bytes = response.body
+                        body = body_bytes.decode("utf-8", errors="ignore")
+                    elif hasattr(response, "text"):
+                        if callable(response.text):
+                            body = response.text()
+                        else:
+                            body = str(response.text)
+                        body_bytes = body.encode("utf-8", errors="ignore")
+                    else:
+                        body = str(response)
+                        body_bytes = body.encode("utf-8", errors="ignore")
+
+                    headers = getattr(response, "headers", {})
+                    content_type = ""
+                    if isinstance(headers, dict):
+                        content_type = headers.get("content-type", headers.get("Content-Type", "")).lower()
+                    body_len = len(body_bytes)
+
                     # Step 1: Status code pre-filter
                     if status not in [200, 206]:
-                        if status == 403:
-                            if getattr(catch_all, "is_wildcard_403", False):
-                                # Server returns 403 on random/nonexistent paths; 403 does not indicate path existence
-                                return path_findings
-                            # Suppress 403 for paths where blocking is expected/normal
-                            # server behavior — these reveal no actionable information.
-                            _EXPECTED_403_PATHS = {"/.htaccess", "/.htpasswd", "/.htgroups"}
-                            if path_config["path"] in _EXPECTED_403_PATHS:
-                                return path_findings
+                        if status == 403 and not _should_suppress_403(
+                            path_config["path"], catch_all, body, status, headers
+                        ):
                             if path_config["severity"] in ("Critical", "High", "critical", "high"):
                                 path_findings.append(Finding(
                                     id=f"SENSITIVE-PATH-BLOCKED-{path_config['path'].replace('/', '-').strip('-').upper()}",
@@ -458,26 +512,6 @@ class SensitivePathScanner:
                                     cwe="CWE-538",
                                 ))
                         return path_findings
-
-                    # Extract body, content_type, and body_len
-                    if hasattr(response, "body") and isinstance(response.body, bytes):
-                        body_bytes = response.body
-                        body = body_bytes.decode("utf-8", errors="ignore")
-                    elif hasattr(response, "text"):
-                        if callable(response.text):
-                            body = response.text()
-                        else:
-                            body = str(response.text)
-                        body_bytes = body.encode("utf-8", errors="ignore")
-                    else:
-                        body = str(response)
-                        body_bytes = body.encode("utf-8", errors="ignore")
-
-                    headers = getattr(response, "headers", {})
-                    content_type = ""
-                    if isinstance(headers, dict):
-                        content_type = headers.get("content-type", headers.get("Content-Type", "")).lower()
-                    body_len = len(body_bytes)
 
                     # Check catch-all baseline rejection
                     if catch_all.has_catch_all:
@@ -621,6 +655,18 @@ class SensitivePathScanner:
                             reason="Body contains login page indicators — not an exposed admin dashboard",
                         )
 
+                # Reject full HTML pages when expecting non-HTML config/env/log/source files
+                html_output_paths = (
+                    "/admin/", "/phpmyadmin/", "/pma/", "/Flash/", "/CVS/",
+                    "/phpinfo.php", "/info.php", "/php_info.php",
+                    "/admin/phpinfo.php", "/secured/phpinfo.php",
+                )
+                if path_config.get("path") not in html_output_paths and ResponseContentValidator.is_html_page(body, content_type):
+                    return VerifyResult(
+                        confirmed=False,
+                        reason="Response is an HTML page — not the raw sensitive file",
+                    )
+
                 # Additional check: if body contains HTML login page indicators, definitively reject as catch-all false positive
                 login_page_indicators = [
                     "<form", "<html", "login", "signin",
@@ -630,7 +676,7 @@ class SensitivePathScanner:
                     1 for ind in login_page_indicators
                     if ind.lower() in body.lower()
                 )
-                if html_indicators_found >= 3 and path_config.get("path") not in ("/admin/", "/phpmyadmin/"):
+                if html_indicators_found >= 3 and path_config.get("path") not in html_output_paths:
                     return VerifyResult(
                         confirmed=False,
                         reason="Body appears to be an HTML login/error page (catch-all route returning 200) — not an actual sensitive file",

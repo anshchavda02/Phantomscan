@@ -66,11 +66,16 @@ class WebSocketTester:
         return findings
 
     async def _test_origin_validation(self, ws_url: str) -> dict[str, Any] | None:
+        proxy = getattr(self.http, "proxy", None)
+        auth_headers = dict(getattr(self.http, "_auth_headers", {}) or {})
+        auth_headers["Origin"] = "https://evil.com"
+        auth_cookies = dict(getattr(self.http, "_auth_cookies", {}) or {})
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(cookies=auth_cookies) as session:
                 async with session.ws_connect(
                     ws_url,
-                    headers={"Origin": "https://evil.com"},
+                    headers=auth_headers,
+                    proxy=proxy,
                     timeout=aiohttp.ClientWSTimeout(ws_receive=8.0),
                     ssl=False,
                 ) as ws:
@@ -106,10 +111,17 @@ class WebSocketTester:
         return None
 
     async def _test_xss_injection(self, ws_url: str) -> dict[str, Any] | None:
+        proxy = getattr(self.http, "proxy", None)
+        auth_headers = dict(getattr(self.http, "_auth_headers", {}) or {})
+        auth_cookies = dict(getattr(self.http, "_auth_cookies", {}) or {})
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(cookies=auth_cookies) as session:
                 async with session.ws_connect(
-                    ws_url, timeout=aiohttp.ClientWSTimeout(ws_receive=8.0), ssl=False,
+                    ws_url,
+                    headers=auth_headers or None,
+                    proxy=proxy,
+                    timeout=aiohttp.ClientWSTimeout(ws_receive=8.0),
+                    ssl=False,
                 ) as ws:
                     for payload in _XSS_PAYLOADS:
                         await ws.send_str(
@@ -147,10 +159,11 @@ class WebSocketTester:
 
     async def _test_no_auth(self, ws_url: str) -> dict[str, Any] | None:
         """Check if WebSocket accepts connections without any auth."""
+        proxy = getattr(self.http, "proxy", None)
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(
-                    ws_url, timeout=aiohttp.ClientWSTimeout(ws_receive=8.0), ssl=False,
+                    ws_url, proxy=proxy, timeout=aiohttp.ClientWSTimeout(ws_receive=8.0), ssl=False,
                 ) as ws:
                     # Try to receive any data without sending auth
                     await ws.send_str(json.dumps({"type": "subscribe", "channel": "all"}))
@@ -158,10 +171,12 @@ class WebSocketTester:
                         msg = await asyncio.wait_for(ws.receive(), timeout=5)
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             data = str(msg.data).lower()
-                            # If we get data back that isn't an auth error
-                            if not any(w in data for w in ("unauthorized", "auth",
-                                                            "forbidden", "denied",
-                                                            "login")):
+                            # Reject auth errors and generic invalid/unrecognized-command/pong rejections
+                            non_data_errors = (
+                                "unauthorized", "auth", "forbidden", "denied", "login",
+                                "invalid", "unknown", "unrecognized", "bad request", "error", "failed",
+                            )
+                            if len(data.strip()) > 2 and data.strip() != "pong" and not any(w in data for w in non_data_errors):
                                 return {
                                     "id": "WS-NO-AUTH",
                                     "title": "WebSocket Accepts Unauthenticated Connections",
@@ -193,16 +208,28 @@ class WebSocketTester:
         self, host: str, scheme: str, observations: list[dict[str, Any]]
     ) -> list[str]:
         endpoints: list[str] = []
-        # Check observations for WebSocket indicators
+        ws_re = re.compile(r"wss?://[^\s\"'<>`]+")
+        # Check observations for WebSocket indicators (preserving case in tokens/paths)
         for obs in observations:
-            val = str(obs.get("value", "")).lower()
-            if "websocket" in val or "ws://" in val or "wss://" in val:
-                ws_re = re.compile(r"wss?://[^\s\"']+")
-                for match in ws_re.findall(val):
-                    endpoints.append(match)
+            raw_val = str(obs.get("value", ""))
+            lower_val = raw_val.lower()
+            if "websocket" in lower_val or "ws://" in lower_val or "wss://" in lower_val:
+                for match in ws_re.findall(raw_val):
+                    cleaned = match.rstrip(".,;:)']}\"\\")
+                    if cleaned:
+                        endpoints.append(cleaned)
+            # Also promote discovered WS-related HTTP routes
+            if "discovered_api" in str(obs.get("name", "")) and isinstance(obs.get("value"), list):
+                for ep in obs["value"]:
+                    route = ep.get("url") if isinstance(ep, dict) else (ep if isinstance(ep, str) else "")
+                    if isinstance(route, str) and any(k in route.lower() for k in ("/ws", "/socket", "/cable", "/hub", "/stream", "/realtime")):
+                        if route.startswith("http"):
+                            endpoints.append(re.sub(r"^https?", scheme, route, count=1))
+                        elif route.startswith("/"):
+                            endpoints.append(f"{scheme}://{host}{route}")
 
         # Generate common WS paths
         for path in _WS_PATHS:
             endpoints.append(f"{scheme}://{host}{path}")
 
-        return list(set(endpoints))
+        return list(dict.fromkeys(endpoints))

@@ -399,22 +399,30 @@ PROFILE_MODULE_MAP: dict[str, set[str]] = {
     "owasp": {
         "sqli_detector", "xss_scanner", "path_traversal", "ssti_detector",
         "csrf_detector", "ssrf", "business_logic", "idor", "jwt_oauth",
+        "anti_automation", "second_order", "http_smuggling", "oob_detector",
+        "ssl_analyzer", "cve_engine", "graphql", "websocket",
         "cors_analyzer", "cookie_analyzer", "info_disclosure",
         "cloud_metadata", "prototype_pollution", "auth_session",
         "vuln_chain", "attack_path", "compliance", "ai_narrative",
     },
     "api": {
         "graphql", "websocket", "mobile_api", "jwt_oauth", "idor",
+        "ssrf", "sqli_detector", "race_condition", "anti_automation",
+        "oob_detector", "prototype_pollution", "http_smuggling",
         "cors_analyzer", "cloud_metadata", "business_logic", "auth_session",
-        "info_disclosure", "cve_engine", "vuln_chain", "attack_path",
-        "compliance", "ai_narrative",
+        "supply_chain", "info_disclosure", "cve_engine", "vuln_chain",
+        "attack_path", "compliance", "ai_narrative",
     },
     "bug-bounty": {
         "subdomain_takeover", "ssrf", "idor", "oob_detector",
         "http_smuggling", "race_condition", "cloud_metadata",
         "dep_confusion", "privacy_scanner", "sqli_detector",
-        "xss_scanner", "path_traversal", "cors_analyzer",
-        "info_disclosure", "vuln_chain", "attack_path", "compliance",
+        "xss_scanner", "path_traversal", "ssti_detector", "csrf_detector",
+        "second_order", "jwt_oauth", "graphql", "websocket",
+        "prototype_pollution", "business_logic", "supply_chain",
+        "ai_app_security", "auth_session", "cve_engine", "ssl_analyzer",
+        "cookie_analyzer", "cors_analyzer", "info_disclosure",
+        "vuln_chain", "attack_path", "compliance",
     },
     "network": {
         "ssl_analyzer", "cve_engine", "vuln_chain", "compliance",
@@ -529,6 +537,16 @@ class PipelineDAG:
         active_findings: list[dict[str, Any]] = list(findings)
         new_observations: list[dict[str, Any]] = list(observations)
 
+        # Propagate configured auth headers/cookies into the HTTP client for all modules
+        auth_headers: dict[str, str] = {}
+        if kwargs.get("auth_cookie"):
+            auth_headers["Cookie"] = str(kwargs["auth_cookie"])
+        if kwargs.get("auth_token"):
+            tok = str(kwargs["auth_token"]).strip()
+            auth_headers["Authorization"] = tok if (tok.lower().startswith("bearer ") or " " in tok) else f"Bearer {tok}"
+        if auth_headers and hasattr(http_client, "set_auth_context"):
+            http_client.set_auth_context(headers=auth_headers)
+
         # Normalize target for scope & local checks
         try:
             norm_target = normalize_target(base_url or target)
@@ -548,13 +566,15 @@ class PipelineDAG:
             modules_to_run = {"continuous_monitor"}
         elif profile in PROFILE_MODULE_MAP:
             modules_to_run = set(PROFILE_MODULE_MAP[profile])
+        elif profile in all_modules:
+            modules_to_run = {profile}
         elif "," in profile:
             modules_to_run = {m.strip() for m in profile.split(",") if m.strip() in all_modules}
         else:
             modules_to_run = set(all_modules.keys()) - {"continuous_monitor"}
 
-        # In deep scan mode, include everything by forcing all modules without pruning
-        if profile in ("deep", "deepscan"):
+        # Force technology-gated probes on comprehensive or explicit API profiles
+        if profile in ("deep", "deepscan", "api"):
             force_all = True
 
         # Generate execution stages via DAG planner
@@ -574,10 +594,13 @@ class PipelineDAG:
             meta = self.get_metadata(name)
             cls = all_modules[name]
 
-            # Fast-fail active modules if the target host was confirmed unreachable during HTTP recon
-            is_target_unreachable = any(obs.get("name") == "http_error" for obs in new_observations) and not any(
-                obs.get("name") in ("http_status", "status_code") for obs in new_observations
+            # Fast-fail active modules only when the target host remained unreachable across HTTP, crawler, and headless browser
+            has_recovered_http = any(
+                (obs.get("name") in ("http_status", "status_code", "browser_status") and obs.get("value"))
+                or (obs.get("name") == "crawler_pages_crawled" and int(obs.get("value") or 0) > 0)
+                for obs in new_observations
             )
+            is_target_unreachable = any(obs.get("name") == "http_error" for obs in new_observations) and not has_recovered_http
             module_timeout = min(meta.timeout_seconds, 4.0) if (is_target_unreachable and not is_post) else meta.timeout_seconds
 
             async with semaphore:
@@ -600,6 +623,7 @@ class PipelineDAG:
                             auth_token=kwargs.get("auth_token"),
                             source_path=kwargs.get("source_path"),
                             check_slopsquatting=kwargs.get("check_slopsquatting", False),
+                            cvss_min=kwargs.get("cvss_min", 0.0),
                         )
 
                     result = await asyncio.wait_for(coro, timeout=module_timeout)

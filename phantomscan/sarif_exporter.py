@@ -44,8 +44,11 @@ def generate_sarif_report(report: dict[str, Any]) -> dict[str, Any]:
     for item in findings:
         if not isinstance(item, dict):
             continue
-
+        if item.get("false_positive") or item.get("suppressed"):
+            continue
         rule_id = str(item.get("id") or item.get("rule_id") or "SECURITY-FINDING")
+        if rule_id.startswith(("COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "CHAIN-")):
+            continue
         title = str(item.get("title", "Security Finding"))
         severity = str(item.get("severity", "medium")).lower()
         confidence = str(item.get("confidence", "high")).lower()

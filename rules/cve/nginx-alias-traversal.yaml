@@ -24,4 +24,11 @@ requests:
       - type: regex
         part: body
         regex:
-          - "root:.*:0:0:"
+          - "(?m)^root:[^:]*:0:0:"
+      - type: word
+        negative: true
+        words:
+          - "<!DOCTYPE"
+          - "<html"
+        condition: or
+        part: body

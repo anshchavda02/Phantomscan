@@ -48,8 +48,9 @@ class HeaderAnalyzer:
         }
 
     def has_header(self, name: str) -> bool:
-        """Check if a header is present (case-insensitive)."""
-        return name.lower() in self.headers
+        """Check if a header is present and non-empty (case-insensitive)."""
+        val = self.headers.get(name.lower())
+        return bool(val and val.strip())
 
     def get_header(self, name: str) -> Optional[str]:
         """Get a header value (case-insensitive), or ``None``."""
@@ -57,18 +58,19 @@ class HeaderAnalyzer:
 
 
 # ── CSP Detection (header + meta tag) ─────────────────────────────────────────
-
+# Use matched quote backreferences (\1 and \2) so directives like 'self' inside
+# content="default-src 'self'; frame-ancestors 'self'" are never truncated.
 _META_CSP_RE = re.compile(
-    r'<meta[^>]+http-equiv=["\']Content-Security-Policy["\']'
-    r'[^>]+content=["\']([^"\']+)["\']',
-    re.IGNORECASE,
+    r'<meta[^>]+http-equiv\s*=\s*(["\'])Content-Security-Policy\1'
+    r'[^>]+content\s*=\s*(["\'])(.*?)\2',
+    re.IGNORECASE | re.DOTALL,
 )
 
 # Also handle reversed attribute order: content before http-equiv
 _META_CSP_RE_ALT = re.compile(
-    r'<meta[^>]+content=["\']([^"\']+)["\']'
-    r'[^>]+http-equiv=["\']Content-Security-Policy["\']',
-    re.IGNORECASE,
+    r'<meta[^>]+content\s*=\s*(["\'])(.*?)\1'
+    r'[^>]+http-equiv\s*=\s*(["\'])Content-Security-Policy\3',
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -96,21 +98,25 @@ def detect_csp(headers: dict[str, Any], html_body: str = "") -> CSPResult:
 
     # Source 2: <meta> tag (valid alternative per spec)
     if html_body:
-        for pattern in (_META_CSP_RE, _META_CSP_RE_ALT):
-            meta_match = pattern.search(html_body)
-            if meta_match:
-                policy = meta_match.group(1)
-                return CSPResult(
-                    present=True,
-                    source="meta_tag",
-                    policy=policy,
-                    frame_ancestors=_extract_directive(policy, "frame-ancestors"),
-                    note=(
-                        "CSP delivered via meta tag rather than HTTP header. "
-                        "Note: meta-tag CSP cannot enforce frame-ancestors or "
-                        "report-uri directives per spec."
-                    ),
-                )
+        clean_html = re.sub(r"<!--.*?-->", "", html_body, flags=re.DOTALL)
+        policies: list[str] = []
+        for m in _META_CSP_RE.finditer(clean_html):
+            policies.append(m.group(3))
+        for m in _META_CSP_RE_ALT.finditer(clean_html):
+            policies.append(m.group(2))
+        if policies:
+            combined_policy = "; ".join(p.strip() for p in policies if p.strip())
+            return CSPResult(
+                present=True,
+                source="meta_tag",
+                policy=combined_policy,
+                frame_ancestors=_extract_directive(combined_policy, "frame-ancestors"),
+                note=(
+                    "CSP delivered via meta tag rather than HTTP header. "
+                    "Note: meta-tag CSP cannot enforce frame-ancestors or "
+                    "report-uri directives per spec."
+                ),
+            )
 
     return CSPResult(present=False)
 

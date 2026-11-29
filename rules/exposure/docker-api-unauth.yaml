@@ -21,10 +21,10 @@ requests:
 
       - type: word
         words:
-          - "ApiVersion"
-          - "DockerVersion"
-          - "ServerVersion"
-          - "DriverStatus"
+          - "\"ApiVersion\""
+          - "\"DockerVersion\""
+          - "\"ServerVersion\""
+          - "\"DriverStatus\""
         condition: or
         part: body
 
@@ -33,4 +33,7 @@ requests:
         words:
           - "<!DOCTYPE"
           - "<html"
+          - "\"error\""
+          - "\"unauthorized\""
+        condition: or
         part: body

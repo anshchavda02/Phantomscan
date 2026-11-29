@@ -50,9 +50,16 @@ class RaceConditionDetector:
         self, url: str, concurrent: int
     ) -> dict[str, Any] | None:
         effective_concurrent = min(max(1, concurrent), 20)
-        tasks = []
-        for _ in range(effective_concurrent):
-            tasks.append(self._single_request(url))
+        gate = asyncio.Event()
+
+        async def _synchronized_request() -> dict[str, Any]:
+            await gate.wait()
+            return await self._single_request(url)
+
+        tasks = [asyncio.create_task(_synchronized_request()) for _ in range(effective_concurrent)]
+        # Yield once so all coroutines block at gate.wait() before releasing simultaneously
+        await asyncio.sleep(0)
+        gate.set()
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         statuses = [
@@ -62,12 +69,20 @@ class RaceConditionDetector:
         if not statuses:
             return None
 
-        success_count = sum(1 for s in statuses if s in (200, 201, 204))
-        error_count = sum(1 for s in statuses if s >= 400)
-        unique_statuses = set(statuses)
+        # Ignore transient network errors (0), WAF blocks (403), rate limits (429), and overload (502-504)
+        meaningful_statuses = [
+            s for s in statuses
+            if s not in (0, 403, 429, 502, 503, 504)
+        ]
+        if len(meaningful_statuses) < 2:
+            return None
 
-        # Race condition signal: if a single-use endpoint succeeds more than once
-        if success_count > 1 and len(unique_statuses) > 1:
+        success_count = sum(1 for s in meaningful_statuses if s in (200, 201, 204))
+        error_count = sum(1 for s in meaningful_statuses if s >= 400)
+        unique_statuses = set(meaningful_statuses)
+
+        # Race condition signal: if a single-use endpoint succeeds multiple times AND yields mixed valid outcomes (e.g. 200 vs 400/409)
+        if success_count > 1 and error_count >= 1 and len(unique_statuses) > 1:
             return {
                 "id": "RACE-CONDITION",
                 "title": f"Possible Race Condition: {url.split('/')[-1]}",

@@ -101,21 +101,40 @@ class BusinessLogicAnalyzer:
                     body_lower = body.lower()
                     content_type = response.headers.get("content-type", "").lower()
                     is_json = "application/json" in content_type
+                    if not is_json:
+                        continue
 
-                    # Check for elevated privileges returned in structured JSON response
-                    has_explicit_priv = (
-                        is_json
-                        and any(
-                            f'"{k}"' in body_lower or f"'{k}'" in body_lower
-                            for k in ("admin", "superuser", "administrator", "granted", "role")
-                        )
+                    try:
+                        parsed_json = json.loads(body)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+                    if not isinstance(parsed_json, dict):
+                        continue
+
+                    # Skip validation error / rejection JSON responses echoing rejected field names
+                    if any(k in parsed_json for k in ("error", "errors")):
+                        continue
+                    err_blob = " ".join(str(parsed_json.get(k, "")).lower() for k in ("message", "msg", "detail", "status") if k in parsed_json)
+                    if any(rej in err_blob for rej in ("not allowed", "invalid", "forbidden", "unauthorized", "rejected", "cannot modify")):
+                        continue
+
+                    # Require elevated privilege state in parsed JSON (not merely `"role": "user"`)
+                    role_val = str(parsed_json.get("role", "")).lower()
+                    priv_val = str(parsed_json.get("privilege", "")).lower()
+                    has_elevated_value = (
+                        role_val in ("admin", "superuser", "administrator")
+                        or priv_val in ("granted", "elevated", "superuser", "admin")
+                        or parsed_json.get("isAdmin") is True
+                        or parsed_json.get("admin") in (True, 1)
+                        or parsed_json.get("is_staff") is True
+                        or parsed_json.get("access_level") == 9999
                     )
                     elevated_diff = any(
                         k in body_lower and k not in baseline_body
                         for k in _PRIVILEGE_INDICATORS
                     )
 
-                    if is_json and (has_explicit_priv or elevated_diff):
+                    if has_elevated_value or elevated_diff:
                         findings.append({
                             "id": "BL-MASS-ASSIGNMENT",
                             "title": "Potential Mass Assignment Vulnerability",
@@ -155,7 +174,12 @@ class BusinessLogicAnalyzer:
             {"amount": -500},
             {"count": -10, "item": "test"},
         ]
-        error_keywords = ("error", "invalid", "negative", "greater than", "positive", "failed", "bad request")
+        error_keywords = (
+            "error", "invalid", "negative", "greater than", "positive",
+            "failed", "bad request", "must be", "minimum", "rejected",
+            "not allowed", "cannot be", "out of range", "validation",
+            "unauthorized", "forbidden",
+        )
 
         for url in candidate_urls:
             # Baseline request with positive values
@@ -179,8 +203,8 @@ class BusinessLogicAnalyzer:
                     content_type = response.headers.get("content-type", "").lower()
                     is_json = "application/json" in content_type
 
-                    # Rejection check: ignore if response explicitly contains validation error keywords
-                    if any(err in body_lower for err in error_keywords) and not any(err in baseline_body for err in error_keywords):
+                    # Rejection check: unconditionally ignore responses containing validation/auth error keywords
+                    if any(err in body_lower for err in error_keywords):
                         continue
 
                     # If response is identical to baseline or a generic HTML page, ignore
@@ -240,38 +264,47 @@ class BusinessLogicAnalyzer:
                         'type="password"' in preflight_body
                         or "type='password'" in preflight_body
                         or '"password"' in preflight_body
-                        or "<form" in preflight_body
                     )
-                    if preflight.status != 200 and not has_login_form:
+                    if preflight.status != 200 or not has_login_form:
                         continue
                 except Exception:
                     continue
 
-                # Time a request with a definitely-invalid user
+                # Interleave invalid and likely-valid username probes so progressive
+                # rate-limiting/tarpitting doesn't inflate only the second group.
                 times_invalid: list[float] = []
-                for _ in range(5):
+                times_valid: list[float] = []
+                valid_candidates = ("admin", "root", "user", "test")
+                aborted = False
+                for idx, user in enumerate(valid_candidates):
                     t0 = time.perf_counter()
-                    await self.http.post(
+                    r_inv = await self.http.post(
                         url,
-                        json={"username": "phantomscan_nonexistent_user_xz9q",
-                              "password": "test123"},
+                        json={"username": f"phantomscan_nonexistent_user_xz9q_{idx}", "password": "wrong_password_xz9q"},
                         retries=1,
                     )
                     times_invalid.append(time.perf_counter() - t0)
+                    if getattr(r_inv, "status", 0) in (404, 405, 429):
+                        aborted = True
+                        break
 
-                # Time a request with common usernames (likely to exist)
-                times_valid: list[float] = []
-                for user in ("admin", "root", "user", "test"):
-                    t0 = time.perf_counter()
-                    await self.http.post(
+                    t1 = time.perf_counter()
+                    r_val = await self.http.post(
                         url,
                         json={"username": user, "password": "wrong_password_xz9q"},
                         retries=1,
                     )
-                    times_valid.append(time.perf_counter() - t0)
+                    times_valid.append(time.perf_counter() - t1)
+                    if getattr(r_val, "status", 0) in (404, 405, 429):
+                        aborted = True
+                        break
 
-                avg_invalid = sum(times_invalid) / len(times_invalid)
-                avg_valid = sum(times_valid) / len(times_valid)
+                if aborted or len(times_invalid) < 3 or len(times_valid) < 3:
+                    continue
+
+                import statistics
+                avg_invalid = statistics.median(times_invalid)
+                avg_valid = statistics.median(times_valid)
                 diff_ms = abs(avg_valid - avg_invalid) * 1000
 
                 # Require at least 800ms difference over multiple samples
@@ -308,12 +341,15 @@ class BusinessLogicAnalyzer:
     async def _test_method_tampering(
         self, target: str, endpoints: list[str]
     ) -> list[dict[str, Any]]:
+        from phantomscan.modules.waf_detector import is_waf_block_page
         findings: list[dict[str, Any]] = []
         test_urls = endpoints[:10] or [target + "/"]
         for url in test_urls:
             try:
                 baseline = await self.http.get(url, retries=1)
             except Exception:
+                continue
+            if getattr(baseline, "status", 0) != 200:
                 continue
             base_text = baseline.text() if hasattr(baseline, "text") and callable(baseline.text) else getattr(baseline, "text", "")
             base_len = len(baseline.body or b"") if hasattr(baseline, "body") else len(base_text)
@@ -322,16 +358,23 @@ class BusinessLogicAnalyzer:
                     response = await self.http.request(method, url, retries=1)
                     resp_text = response.text() if hasattr(response, "text") and callable(response.text) else getattr(response, "text", "")
                     resp_len = len(response.body or b"") if hasattr(response, "body") else len(resp_text)
+                    resp_hdrs = getattr(response, "headers", {}) or {}
+                    if is_waf_block_page(resp_text, getattr(response, "status", 0), resp_hdrs):
+                        continue
+                    resp_low = resp_text.lower()
+                    if any(rej in resp_low[:400] for rej in ("method not allowed", "not supported", "bad request", "unauthorized", "forbidden", "not found")):
+                        continue
 
-                    # If both are HTML responses and body length is within 15%, this is a static page
-                    # or standard server response differing only by dynamic CSRF tokens, session IDs, or timestamps
                     content_type = getattr(response, "content_type", "") or ""
-                    if not content_type and hasattr(response, "headers") and isinstance(response.headers, dict):
-                        content_type = response.headers.get("content-type", "")
+                    if not content_type and isinstance(resp_hdrs, dict):
+                        content_type = resp_hdrs.get("content-type", "")
                     if "text/html" in content_type.lower() and base_len > 0:
                         ratio = abs(resp_len - base_len) / max(base_len, resp_len)
                         if ratio < 0.15:
                             continue
+
+                    if method == "TRACE" and "trace /" not in resp_low and "message/http" not in content_type.lower():
+                        continue
 
                     if (
                         response.status == 200
@@ -371,7 +414,11 @@ class BusinessLogicAnalyzer:
         base = target.rstrip("/")
         endpoints: set[str] = set()
         keywords = ("/api", "/rest", "/basket", "/cart", "/order", "/coupon", "/discount", "/checkout", "/payment", "/quantity", "/item")
-        static_doc_keywords = ("/terms", "/privacy", "/policy", "/legal", "/about", "/help", "/docs", "/faq", ".html", ".htm", ".txt", ".md")
+        static_doc_keywords = (
+            "/terms", "/privacy", "/policy", "/legal", "/about", "/help", "/docs",
+            "/faq", "/blog", "/news", "/swagger", "/openapi", "/api-docs",
+            ".html", ".htm", ".txt", ".md", ".js", ".css", ".png", ".svg", ".jpg", ".woff", ".xml",
+        )
 
         def check_and_add(item: str) -> None:
             if isinstance(item, str):
@@ -393,10 +440,6 @@ class BusinessLogicAnalyzer:
                 for v in val.values():
                     if isinstance(v, str):
                         check_and_add(v)
-
-        # Fallback common business logic routes
-        for probe in ("/rest/basket", "/api/BasketItems", "/rest/order-history", "/api/Feedbacks", "/api/Quantitys", "/api/Coupon"):
-            endpoints.add(f"{base}{probe}")
 
         return list(endpoints)[:30]
 

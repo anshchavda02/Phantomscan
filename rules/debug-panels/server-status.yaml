@@ -20,8 +20,12 @@ requests:
       - type: word
         words:
           - "Apache Server Status for"
+        part: body
+      - type: word
+        words:
           - "Server Version:"
           - "Total Accesses:"
+          - "Current Time:"
         condition: or
         part: body
       - type: word

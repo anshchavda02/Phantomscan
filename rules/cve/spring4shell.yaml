@@ -23,6 +23,18 @@ requests:
       - type: word
         words:
           - "class.module.classLoader"
+          - "PropertyAccessException"
+          - "MethodInvocationException"
+        condition: and
+        part: body
+      - type: word
+        words:
           - "org.springframework"
+        part: body
+      - type: word
+        negative: true
+        words:
+          - "<!DOCTYPE"
+          - "<html"
         condition: or
         part: body

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 from phantomscan.models import Finding
 
@@ -88,53 +89,107 @@ class CORSAnalyzer:
         if not http_client or not url:
             return findings
 
-        try:
-            res = await http_client.get(url, headers={"Origin": self.TEST_ORIGIN})
-            if not res or getattr(res, "status", 0) >= 500:
-                return findings
+        parsed_target = urlparse(url)
+        host = parsed_target.hostname or ""
+        test_origins: list[tuple[str, str]] = [
+            (self.TEST_ORIGIN, "arbitrary"),
+            ("null", "null"),
+        ]
+        if host:
+            test_origins.extend([
+                (f"https://{host}.evil.com", "prefix"),
+                (f"https://evil{host}", "suffix"),
+            ])
 
-            headers = getattr(res, "headers", {})
-            lowered = {k.lower(): str(v) for k, v in headers.items()}
-            if "x-amzn-waf-action" in lowered or lowered.get("cf-mitigated") == "challenge":
-                return findings
+        for test_origin, kind in test_origins:
+            try:
+                res = await http_client.get(url, headers={"Origin": test_origin})
+                status_code = getattr(res, "status", 0)
+                if not res or status_code < 200 or status_code >= 300:
+                    continue
 
-            acao = lowered.get("access-control-allow-origin", "").strip()
-            acac = lowered.get("access-control-allow-credentials", "false").strip().lower()
+                headers = getattr(res, "headers", {})
+                lowered = {k.lower(): str(v) for k, v in headers.items()}
+                if "x-amzn-waf-action" in lowered or lowered.get("cf-mitigated") == "challenge":
+                    continue
 
-            if acao == self.TEST_ORIGIN:
-                if acac == "true":
-                    findings.append(Finding(
-                        id="CORS-ARBITRARY-ORIGIN-WITH-CREDENTIALS",
-                        title="Critical CORS Origin Reflection with Credentials",
-                        severity="critical",
-                        confidence="high",
-                        verification_method="active_confirmation",
-                        category="web",
-                        target=url,
-                        evidence=(
-                            f"Sent Origin: {self.TEST_ORIGIN}\n"
-                            f"Received Access-Control-Allow-Origin: {acao}\n"
-                            f"Received Access-Control-Allow-Credentials: {acac}"
-                        ),
-                        recommendation="Validate Origin headers against an explicit, strict server-side whitelist. Never blindly reflect the Origin header when credentials are supported.",
-                    ))
-                else:
-                    findings.append(Finding(
-                        id="CORS-ARBITRARY-ORIGIN-REFLECTED",
-                        title="Insecure CORS Arbitrary Origin Reflection",
-                        severity="medium",
-                        confidence="high",
-                        verification_method="active_confirmation",
-                        category="web",
-                        target=url,
-                        evidence=(
-                            f"Sent Origin: {self.TEST_ORIGIN}\n"
-                            f"Received Access-Control-Allow-Origin: {acao}"
-                        ),
-                        recommendation="Ensure the Origin header is validated against an allowed whitelist instead of being reflected.",
-                    ))
-        except Exception as exc:
-            logger.debug("CORS active reflection test failed for %s: %s", url, exc)
+                acao = lowered.get("access-control-allow-origin", "").strip()
+                acac = lowered.get("access-control-allow-credentials", "false").strip().lower()
+                # Static public assets without credentials reflecting Origin are benign CDN behavior
+                url_path = urlparse(url).path.lower()
+                if acac != "true" and url_path.endswith((".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico")):
+                    continue
+
+                if acao == test_origin:
+                    if kind == "arbitrary":
+                        if acac == "true":
+                            findings.append(Finding(
+                                id="CORS-ARBITRARY-ORIGIN-WITH-CREDENTIALS",
+                                title="Critical CORS Origin Reflection with Credentials",
+                                severity="critical",
+                                confidence="high",
+                                verification_method="active_confirmation",
+                                category="web",
+                                target=url,
+                                evidence=(
+                                    f"Sent Origin: {test_origin}\n"
+                                    f"Received Access-Control-Allow-Origin: {acao}\n"
+                                    f"Received Access-Control-Allow-Credentials: {acac}"
+                                ),
+                                recommendation="Validate Origin headers against an explicit, strict server-side whitelist. Never blindly reflect the Origin header when credentials are supported.",
+                            ))
+                        else:
+                            findings.append(Finding(
+                                id="CORS-ARBITRARY-ORIGIN-REFLECTED",
+                                title="Insecure CORS Arbitrary Origin Reflection",
+                                severity="medium",
+                                confidence="high",
+                                verification_method="active_confirmation",
+                                category="web",
+                                target=url,
+                                evidence=(
+                                    f"Sent Origin: {test_origin}\n"
+                                    f"Received Access-Control-Allow-Origin: {acao}"
+                                ),
+                                recommendation="Ensure the Origin header is validated against an allowed whitelist instead of being reflected.",
+                            ))
+                    elif kind == "null" and not any(f.id == "CORS-ARBITRARY-ORIGIN-WITH-CREDENTIALS" for f in findings):
+                        findings.append(Finding(
+                            id="CORS-NULL-ORIGIN-ALLOWED",
+                            title="CORS Allows 'null' Origin",
+                            severity="high" if acac == "true" else "medium",
+                            confidence="high",
+                            verification_method="active_confirmation",
+                            category="web",
+                            target=url,
+                            evidence=(
+                                f"Sent Origin: null\n"
+                                f"Received Access-Control-Allow-Origin: {acao}\n"
+                                f"Received Access-Control-Allow-Credentials: {acac}"
+                            ),
+                            recommendation="Disallow the 'null' Origin in CORS policies, as sandboxed iframes and local files send Origin: null.",
+                        ))
+                    elif kind in ("prefix", "suffix") and not any(
+                        f.id in ("CORS-ARBITRARY-ORIGIN-WITH-CREDENTIALS", "CORS-ARBITRARY-ORIGIN-REFLECTED")
+                        for f in findings
+                    ):
+                        findings.append(Finding(
+                            id="CORS-ORIGIN-WHITELIST-BYPASS",
+                            title="Weak CORS Origin Regex / Allowlist Bypass",
+                            severity="high" if acac == "true" else "medium",
+                            confidence="high",
+                            verification_method="active_confirmation",
+                            category="web",
+                            target=url,
+                            evidence=(
+                                f"Bypass Origin ({kind}): {test_origin}\n"
+                                f"Received Access-Control-Allow-Origin: {acao}\n"
+                                f"Received Access-Control-Allow-Credentials: {acac}"
+                            ),
+                            recommendation="Anchor origin regexes cleanly (^https://...) with exact hostname matching rather than prefix/suffix substring checks.",
+                        ))
+            except Exception as exc:
+                logger.debug("CORS active reflection test failed for %s (%s): %s", url, test_origin, exc)
 
         return findings
 
@@ -157,16 +212,26 @@ class CORSAnalyzer:
 
         # 2. Active origin reflection testing
         if self.http:
+            from urllib.parse import urljoin
             targets_to_test = [base_url]
             for obs in observations:
                 name = obs.get("name", "")
                 val = obs.get("value")
-                if name in ("discovered_urls", "api_endpoints") and isinstance(val, list):
-                    for u in val:
-                        if isinstance(u, str) and u.startswith("http") and u not in tested_urls:
-                            targets_to_test.append(u)
-                            if len(targets_to_test) >= 4:
+                if name in ("discovered_urls", "api_endpoints", "discovered_api_routes") and isinstance(val, list):
+                    for item in val:
+                        cand_url = ""
+                        if isinstance(item, dict):
+                            cand_url = str(item.get("url", ""))
+                        elif isinstance(item, str):
+                            cand_url = item
+                        if cand_url and not cand_url.startswith("http") and cand_url.startswith("/"):
+                            cand_url = urljoin(base_url.rstrip("/") + "/", cand_url.lstrip("/"))
+                        if cand_url.startswith("http") and cand_url not in targets_to_test:
+                            targets_to_test.append(cand_url)
+                            if len(targets_to_test) >= 10:
                                 break
+                if len(targets_to_test) >= 10:
+                    break
 
             for u in targets_to_test:
                 if u in tested_urls:

@@ -60,13 +60,24 @@ class InfoDisclosureDetector:
                     ))
                     break  # report one stack trace per response
 
-        # 2. Internal IP address disclosure
-        combined_text = f"{body[:20000]}\n" + "\n".join(f"{k}: {v}" for k, v in hdrs.items())
-        ip_matches = list(set(self.INTERNAL_IP_REGEX.findall(combined_text)))
-        real_internal_ips = [
-            ip for ip in ip_matches
-            if not ip.startswith("127.") and not ip.endswith(".0") and not ip.endswith(".255")
-        ]
+        # 2. Internal IP address disclosure (skip loopback/broadcast/documentation/version strings)
+        combined_text = f"{body[:20000]}\n" + "\n".join(
+            f"{k}: {v}" for k, v in hdrs.items()
+            if k.lower() not in ("date", "expires", "last-modified", "x-forwarded-for", "cf-connecting-ip", "true-client-ip")
+        )
+        real_internal_ips: list[str] = []
+        seen_ips: set[str] = set()
+        for m_ip in self.INTERNAL_IP_REGEX.finditer(combined_text):
+            ip = m_ip.group(0)
+            if ip in seen_ips:
+                continue
+            seen_ips.add(ip)
+            if ip.startswith("127.") or ip.endswith(".0") or ip.endswith(".255"):
+                continue
+            ctx = combined_text[max(0, m_ip.start() - 32):min(len(combined_text), m_ip.end() + 16)].lower()
+            if re.search(r"(?:version|ver|release|build|sdk|api|v)\s*[:=\"'/-]*$", ctx[:32]):
+                continue
+            real_internal_ips.append(ip)
         if real_internal_ips:
             findings.append(Finding(
                 id="INFO-DISCLOSURE-INTERNAL-IP",
@@ -81,11 +92,15 @@ class InfoDisclosureDetector:
                 cwe="CWE-200",
             ))
 
-        # 3. Server version disclosure
+        # 3. Server version disclosure (ignore generic protocol/OS tokens like HTTP/1.1 or Microsoft-HTTPAPI)
         server_val = lowered_headers.get("server", "")
         powered_by = lowered_headers.get("x-powered-by", "")
         disclosed_banners = []
-        if server_val and self.VERSION_DISCLOSURE_REGEX.search(server_val):
+        if (
+            server_val
+            and self.VERSION_DISCLOSURE_REGEX.search(server_val)
+            and not any(benign in server_val.lower() for benign in ("microsoft-httpapi", "http/"))
+        ):
             disclosed_banners.append(f"Server: {server_val}")
         if powered_by and self.VERSION_DISCLOSURE_REGEX.search(powered_by):
             disclosed_banners.append(f"X-Powered-By: {powered_by}")
@@ -127,11 +142,17 @@ class InfoDisclosureDetector:
                 headers.update({str(k): str(v) for k, v in val.items()})
 
         # 2. If no body and http client is available, fetch the base page
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", errors="replace")
         if not body and self.http:
             try:
                 res = await self.http.get(base_url)
                 if res:
-                    body = getattr(res, "body", "") or (res.text() if hasattr(res, "text") else "")
+                    if hasattr(res, "text") and callable(res.text):
+                        body = res.text()
+                    else:
+                        raw_body = getattr(res, "body", "")
+                        body = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, bytes) else str(raw_body or "")
                     if hasattr(res, "headers") and isinstance(res.headers, dict):
                         headers.update({str(k): str(v) for k, v in res.headers.items()})
             except Exception:

@@ -20,7 +20,6 @@ requests:
         words:
           - "Error Log for"
           - "Error Logging Modules and Handlers"
-          - "HTTP Exceptions"
         condition: or
         part: body
       - type: word

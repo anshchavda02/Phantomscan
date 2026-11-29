@@ -153,11 +153,11 @@ func main() {
 	sort.Ints(openPortNums)
 
 	resp := Response{
-		Schema:    "phantomscan.engine.v1",
-		Engine:    "go-portscan",
-		Status:    "ok",
-		Target:    req.Target,
-		StartedAt: start,
+		Schema:     "phantomscan.engine.v1",
+		Engine:     "go-portscan",
+		Status:     "ok",
+		Target:     req.Target,
+		StartedAt:  start,
 		FinishedAt: time.Now().UTC().Format(time.RFC3339),
 		Findings:   findings,
 		Observations: []Observation{
@@ -207,17 +207,37 @@ func isNumeric(s string) bool {
 
 func selectPorts(mode string) []int {
 	trimmed := strings.TrimSpace(mode)
-	if strings.Contains(trimmed, ",") || isNumeric(trimmed) {
+	if strings.Contains(trimmed, ",") || strings.Contains(trimmed, "-") || isNumeric(trimmed) {
 		seen := map[int]struct{}{}
 		var out []int
-		for _, part := range strings.Split(trimmed, ",") {
-			pStr := strings.TrimSpace(part)
-			var p int
-			if _, err := fmt.Sscanf(pStr, "%d", &p); err == nil && p > 0 && p <= 65535 {
+		addPort := func(p int) {
+			if p > 0 && p <= 65535 {
 				if _, ok := seen[p]; !ok {
 					seen[p] = struct{}{}
 					out = append(out, p)
 				}
+			}
+		}
+		for _, part := range strings.Split(trimmed, ",") {
+			pStr := strings.TrimSpace(part)
+			if pStr == "" {
+				continue
+			}
+			if strings.Contains(pStr, "-") {
+				bounds := strings.SplitN(pStr, "-", 2)
+				var start, end int
+				_, err1 := fmt.Sscanf(strings.TrimSpace(bounds[0]), "%d", &start)
+				_, err2 := fmt.Sscanf(strings.TrimSpace(bounds[1]), "%d", &end)
+				if err1 == nil && err2 == nil && start > 0 && end >= start && end <= 65535 {
+					for p := start; p <= end; p++ {
+						addPort(p)
+					}
+					continue
+				}
+			}
+			var p int
+			if _, err := fmt.Sscanf(pStr, "%d", &p); err == nil {
+				addPort(p)
 			}
 		}
 		if len(out) > 0 {
@@ -343,10 +363,10 @@ func scanPort(ctx context.Context, host string, port int, timeout time.Duration)
 
 // probes contains port-specific handshake bytes to elicit a banner.
 var probes = map[int][]byte{
-	21:   nil,                                                 // FTP sends banner on connect
-	22:   nil,                                                 // SSH sends banner on connect
-	23:   nil,                                                 // Telnet sends banner on connect
-	25:   nil,                                                 // SMTP sends banner on connect
+	21:   nil, // FTP sends banner on connect
+	22:   nil, // SSH sends banner on connect
+	23:   nil, // Telnet sends banner on connect
+	25:   nil, // SMTP sends banner on connect
 	80:   []byte("HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n"),
 	8080: []byte("HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n"),
 	8888: []byte("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"),
@@ -358,22 +378,6 @@ var probes = map[int][]byte{
 		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
 		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
 		"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
-}
-
-func grabBanner(conn net.Conn, port int) string {
-	conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	probe, hasProbe := probes[port]
-	if hasProbe && len(probe) > 0 {
-		conn.Write(probe) // intentionally ignore write errors
-	}
-
-	buf := make([]byte, 2048)
-	n, _ := conn.Read(buf)
-	if n == 0 {
-		return ""
-	}
-	return string(buf[:n])
 }
 
 // grabBannerAdaptive uses adaptive timeout: if the initial connect
@@ -414,23 +418,24 @@ func sanitizeBanner(raw string) string {
 }
 
 func inferServiceFromBanner(banner string) string {
-	lower := strings.ToLower(banner)
+	trimmed := strings.TrimSpace(banner)
+	lower := strings.ToLower(trimmed)
 	switch {
-	case strings.Contains(lower, "ssh"):
+	case strings.HasPrefix(lower, "ssh-"):
 		return "ssh"
-	case strings.Contains(lower, "http"):
+	case strings.HasPrefix(lower, "http/"):
 		return "http"
-	case strings.Contains(lower, "ftp"):
+	case strings.HasPrefix(lower, "220 ") && (strings.Contains(lower, "ftp") || strings.Contains(lower, "filezilla")):
 		return "ftp"
-	case strings.Contains(lower, "smtp"):
+	case strings.HasPrefix(lower, "220 ") && (strings.Contains(lower, "smtp") || strings.Contains(lower, "esmtp") || strings.Contains(lower, "postfix")):
 		return "smtp"
-	case strings.Contains(lower, "+ok") || strings.Contains(lower, "-err"):
+	case strings.HasPrefix(lower, "+ok") || strings.HasPrefix(lower, "-err"):
 		return "pop3"
-	case strings.Contains(lower, "redis"):
+	case strings.HasPrefix(lower, "+pong") || strings.Contains(lower, "noauth authentication required"):
 		return "redis"
-	case strings.Contains(lower, "mongo"):
+	case strings.Contains(lower, "ismaster") || strings.Contains(lower, "mongodb"):
 		return "mongodb"
-	case strings.Contains(lower, "elastic"):
+	case strings.Contains(lower, "cluster_name") && strings.Contains(lower, "elasticsearch"):
 		return "elasticsearch"
 	}
 	return "unknown"
@@ -440,11 +445,49 @@ func inferServiceFromBanner(banner string) string {
 
 func classifyPorts(target string, results []PortResult) []Finding {
 	findings := []Finding{}
+	// Firewall/load-balancer tarpit heuristic: if >15 ports report open with >80% zero banners,
+	// TCP SYNs are being intercepted by a proxy/firewall rather than real backend services.
+	if len(results) > 15 {
+		emptyBanners := 0
+		for _, pr := range results {
+			if strings.TrimSpace(pr.Banner) == "" {
+				emptyBanners++
+			}
+		}
+		if emptyBanners*100 >= len(results)*80 {
+			return findings
+		}
+	}
+
 	for _, pr := range results {
 		risk, ok := riskyPorts[pr.Port]
 		if !ok {
 			continue
 		}
+		bannerLower := strings.ToLower(pr.Banner)
+		// If banner confirms authentication is enforced (e.g. Redis -NOAUTH, HTTP 401/403),
+		// avoid false unauthenticated-exposure high/critical severity.
+		authRequired := strings.Contains(bannerLower, "-noauth") ||
+			strings.Contains(bannerLower, "authentication required") ||
+			strings.HasPrefix(bannerLower, "http/1.1 401") ||
+			strings.HasPrefix(bannerLower, "http/1.0 401") ||
+			strings.HasPrefix(bannerLower, "http/1.1 403") ||
+			strings.HasPrefix(bannerLower, "http/1.0 403")
+
+		sev := risk.level
+		conf := "high"
+		rec := fmt.Sprintf(
+			"%s Restrict access to trusted networks only and verify authentication and patch status.",
+			risk.note,
+		)
+		if authRequired {
+			sev = "info"
+			rec = fmt.Sprintf(
+				"Port %d appears reachable on the network, though the service responded with an authentication challenge/denial. Restrict access to trusted networks only.",
+				pr.Port,
+			)
+		}
+
 		evidence := fmt.Sprintf(
 			"TCP port %d is open. Service: %s.",
 			pr.Port, pr.Service,
@@ -458,18 +501,15 @@ func classifyPorts(target string, results []PortResult) []Finding {
 			evidence += fmt.Sprintf(" Banner: %s", b)
 		}
 		findings = append(findings, Finding{
-			ID:         fmt.Sprintf("OPEN-RISKY-PORT-%d", pr.Port),
-			Title:      "Risk-sensitive service is reachable",
-			Severity:   risk.level,
-			Confidence: "high",
-			Category:   "network",
-			Target:     target,
-			Evidence:   evidence,
-			Recommendation: fmt.Sprintf(
-				"%s Restrict access to trusted networks only and verify authentication and patch status.",
-				risk.note,
-			),
-			References: []string{},
+			ID:             fmt.Sprintf("OPEN-RISKY-PORT-%d", pr.Port),
+			Title:          "Risk-sensitive service is reachable",
+			Severity:       sev,
+			Confidence:     conf,
+			Category:       "network",
+			Target:         target,
+			Evidence:       evidence,
+			Recommendation: rec,
+			References:     []string{},
 		})
 	}
 	return findings

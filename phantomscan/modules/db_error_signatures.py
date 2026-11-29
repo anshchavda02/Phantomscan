@@ -31,8 +31,8 @@ SIGNATURES: list[dict[str, object]] = [
     {
         "db_type": "MySQL",
         "patterns": [
-            r"SQL syntax.*?MySQL",
-            r"Warning.*?\Wmysqli?_",
+            r"SQL syntax.{0,80}?MySQL",
+            r"Warning:.{0,40}?\Wmysqli?_",
             r"mysql_fetch_array\(\)",
             r"mysql_fetch_assoc\(\)",
             r"mysql_num_rows\(\)",
@@ -50,8 +50,8 @@ SIGNATURES: list[dict[str, object]] = [
     {
         "db_type": "PostgreSQL",
         "patterns": [
-            r"PostgreSQL.*?ERROR",
-            r"Warning.*?\Wpg_",
+            r"PostgreSQL.{0,80}?ERROR",
+            r"Warning:.{0,40}?\Wpg_",
             r"valid PostgreSQL result",
             r"Npgsql\.",
             r"PG::SyntaxError",
@@ -61,10 +61,10 @@ SIGNATURES: list[dict[str, object]] = [
     {
         "db_type": "MSSQL",
         "patterns": [
-            r"Driver.*? SQL[\-\_\ ]*Server",
-            r"OLE DB.*? SQL Server",
-            r"\bSQL Server[^&]+Driver",
-            r"Warning.*?\Wmssql_",
+            r"Driver.{0,60}?SQL[\-\_\ ]*Server",
+            r"OLE DB.{0,60}?SQL Server",
+            r"\bSQL Server[^&<\n]{1,60}Driver",
+            r"Warning:.{0,40}?\Wmssql_",
             r"System\.Data\.SqlClient\.SqlException",
             r"System\.Data\.OleDb\.OleDbException",
             r"System\.Data\.Odbc\.OdbcException",
@@ -72,7 +72,7 @@ SIGNATURES: list[dict[str, object]] = [
             r"Microsoft OLE DB Provider for ODBC Drivers",
             r"Microsoft OLE DB Provider for SQL Server",
             r"ODBC SQL Server Driver",
-            r"Incorrect syntax near",
+            r"Incorrect syntax near ['\"\w]",
             r"Line \d+: Incorrect syntax near",
             r"Procedure or function '.*?' expects parameter",
         ],
@@ -92,10 +92,10 @@ SIGNATURES: list[dict[str, object]] = [
     {
         "db_type": "Oracle",
         "patterns": [
-            r"\bORA-[0-9]{4,5}",
+            r"\bORA-[0-9]{4,5}\b",
             r"Oracle error",
-            r"Oracle.*?Driver",
-            r"Warning.*?\Woci_",
+            r"Oracle.{0,60}?Driver",
+            r"Warning:.{0,40}?\Woci_",
             r"quoted string not properly terminated",
         ],
     },
@@ -105,7 +105,7 @@ SIGNATURES: list[dict[str, object]] = [
             r"SQLite/JDBCDriver",
             r"SQLite\.Exception",
             r"System\.Data\.SQLite\.SQLiteException",
-            r"Warning.*?\Wsqlite_",
+            r"Warning:.{0,40}?\Wsqlite_",
             r"\[SQLITE_ERROR\]",
             r"sqlite3\.OperationalError",
             r"SequelizeDatabaseError",
@@ -137,6 +137,24 @@ for _db in SIGNATURES:
     _db_type = str(_db["db_type"])
     for _raw in _db["patterns"]:  # type: ignore[union-attr]
         _COMPILED.append((_db_type, re.compile(str(_raw), re.IGNORECASE)))
+
+
+def find_all_signatures(body: str) -> list[ErrorMatch]:
+    """Scan *body* for all matching vendor-exact database error signatures."""
+    matches: list[ErrorMatch] = []
+    seen: set[str] = set()
+    for db_type, pattern in _COMPILED:
+        match = pattern.search(body)
+        if match and pattern.pattern not in seen:
+            seen.add(pattern.pattern)
+            matches.append(
+                ErrorMatch(
+                    db_type=db_type,
+                    signature=pattern.pattern,
+                    matched_text=match.group(0),
+                )
+            )
+    return matches
 
 
 def find_signature(body: str) -> Optional[ErrorMatch]:

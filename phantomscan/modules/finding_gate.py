@@ -98,7 +98,10 @@ def gate_finding(
         mod = str(candidate.get("module", "")).lower()
         cat = str(candidate.get("category", "")).lower()
         ev = str(candidate.get("evidence", "")).lower()
-        if mod in ("headers", "whois", "dns", "ssl", "cookie", "ssl_analyzer") or cat in ("headers", "dns", "ssl", "recon"):
+        if (
+            mod in ("headers", "whois", "dns", "ssl", "cookie", "ssl_analyzer", "header_analyzer", "cookie_analyzer")
+            or cat in ("headers", "dns", "ssl", "tls", "recon", "cookies", "cookie", "info", "disclosure", "misconfiguration", "configuration")
+        ):
             candidate["verification_method"] = "passive_observation"
         elif "baseline" in ev or "differential" in ev or "baseline_differential" in ev:
             candidate["verification_method"] = "baseline_differential"
@@ -115,6 +118,9 @@ def gate_finding(
 
     # ── Check 6: status valid ─────────────────────────────────────────────
     status = str(candidate.get("status", "confirmed")).lower()
+    if status in ("false_positive", "suppressed", "rejected"):
+        _reject(candidate, fp_log, f"Finding status is '{status}'")
+        return None
     if status not in VALID_FINDING_STATUSES:
         status = "confirmed"
     candidate["status"] = status
@@ -144,11 +150,19 @@ def gate_finding(
 
     # ── Check 8: XSS findings require syntax-breaking character evidence ─
     fid = str(candidate.get("id", ""))
-    if fid in ("XSS-REFLECTED", "XSS-REFLECTED-FORM"):
-        if "<" not in evidence and ">" not in evidence and '"' not in evidence and "'" not in evidence:
+    if fid in ("XSS-REFLECTED", "XSS-REFLECTED-FORM", "XSS-STORED"):
+        payload_part = evidence
+        m_payload = re.search(
+            r"Payload:\s*(.+?)(?:\s*\|\s*(?:Context|URL|Param|Response):|\n|$)",
+            evidence,
+            re.IGNORECASE,
+        )
+        if m_payload:
+            payload_part = m_payload.group(1)
+        if "<" not in payload_part and ">" not in payload_part and '"' not in payload_part and "'" not in payload_part:
             _reject(candidate, fp_log, "XSS finding lacks syntax-breaking character injection evidence")
             return None
-        if "javascript:phantomscan_js" in evidence:
+        if "javascript:phantomscan_js" in payload_part:
             _reject(candidate, fp_log, "XSS finding based solely on plain javascript URI probe without HTML context escape")
             return None
 

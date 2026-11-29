@@ -38,24 +38,27 @@ class SSLAnalyzer:
         findings: list[Finding] = []
         target = f"{host}:{port}" if host else f"https://target:{port}"
 
-        # 1. Check protocol versions
-        protocols = cert_data.get("protocols", [])
-        if isinstance(protocols, list):
-            for proto in protocols:
-                proto_str = str(proto).lower().strip()
-                if proto_str in self.DEPRECATED_PROTOCOLS:
-                    name, sev, desc = self.DEPRECATED_PROTOCOLS[proto_str]
-                    findings.append(Finding(
-                        id=f"TLS-DEPRECATED-PROTOCOL-{name.replace('.', '_')}",
-                        title=f"Deprecated TLS Protocol Enabled: {name}",
-                        severity=sev,
-                        confidence="high",
-                        verification_method="passive_observation",
-                        category="ssl",
-                        target=target,
-                        evidence=f"Server negotiated or supports {name}. {desc}",
-                        recommendation=f"Disable {name} in server TLS configuration and enforce TLS 1.2 or TLS 1.3.",
-                    ))
+        # 1. Check protocol versions (plural list and/or singular negotiated protocol)
+        raw_protocols = cert_data.get("protocols")
+        protocols: list[str] = list(raw_protocols) if isinstance(raw_protocols, list) else []
+        singular_proto = cert_data.get("protocol")
+        if isinstance(singular_proto, str) and singular_proto.strip() and singular_proto not in protocols:
+            protocols.append(singular_proto)
+        for proto in protocols:
+            proto_str = str(proto).lower().strip()
+            if proto_str in self.DEPRECATED_PROTOCOLS:
+                name, sev, desc = self.DEPRECATED_PROTOCOLS[proto_str]
+                findings.append(Finding(
+                    id=f"TLS-DEPRECATED-PROTOCOL-{name.replace('.', '_')}",
+                    title=f"Deprecated TLS Protocol Enabled: {name}",
+                    severity=sev,
+                    confidence="high",
+                    verification_method="passive_observation",
+                    category="ssl",
+                    target=target,
+                    evidence=f"Server negotiated or supports {name}. {desc}",
+                    recommendation=f"Disable {name} in server TLS configuration and enforce TLS 1.2 or TLS 1.3.",
+                ))
 
         # 2. Check certificate expiration
         expires_at = cert_data.get("expires_at") or cert_data.get("not_after")
@@ -118,9 +121,15 @@ class SSLAnalyzer:
                 recommendation="Replace self-signed certificate with a certificate issued by a trusted Certificate Authority.",
             ))
 
-        # 4. Check weak cipher suites
-        ciphers = cert_data.get("ciphers", [])
-        if isinstance(ciphers, list):
+        # 4. Check weak cipher suites (plural list and/or singular negotiated cipher)
+        raw_ciphers = cert_data.get("ciphers")
+        ciphers: list[Any] = list(raw_ciphers) if isinstance(raw_ciphers, list) else []
+        singular_cipher = cert_data.get("cipher")
+        if singular_cipher:
+            c_name = singular_cipher[0] if isinstance(singular_cipher, (tuple, list)) and singular_cipher else singular_cipher
+            if c_name and c_name not in ciphers:
+                ciphers.append(c_name)
+        if ciphers:
             weak_found = []
             for c in ciphers:
                 c_str = str(c).upper()

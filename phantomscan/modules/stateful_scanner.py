@@ -83,12 +83,12 @@ class StatefulScanner:
         confirm_url = None
 
         for ep in endpoints:
-            ep_l = ep.lower()
-            if "cart" in ep_l or "basket" in ep_l or "add" in ep_l:
+            ep_l = ep.lower().split("?")[0]
+            if re.search(r"/(?:cart|basket|add[-_]?to[-_]?cart)(?:/|$)", ep_l):
                 cart_url = ep
-            elif "checkout" in ep_l or "pay" in ep_l:
+            elif re.search(r"/(?:checkout|payment)(?:/|$)", ep_l):
                 checkout_url = ep
-            elif "confirm" in ep_l or "complete" in ep_l or "order" in ep_l:
+            elif re.search(r"/(?:confirm|complete|place[-_]?order)(?:/|$)", ep_l):
                 confirm_url = ep
 
         if cart_url and checkout_url and confirm_url:
@@ -115,10 +115,11 @@ class StatefulScanner:
                     json=step.get("payload"),
                     headers=headers,
                     cookies=self.state.cookies,
+                    allow_redirects=False,
                     retries=1,
                 )
 
-                if response.status >= 400:
+                if response.status >= 400 or response.status in (301, 302, 303, 307, 308):
                     return False
 
                 # Update state
@@ -142,17 +143,33 @@ class StatefulScanner:
         if len(workflow) < 3:
             return None
 
-        # Reset state
-        self.state = WorkflowState()
         first_step = workflow[0]
         last_step = workflow[-1]
 
-        # Execute only step 1
+        # Baseline: calling final step cold without starting workflow must NOT already succeed
+        try:
+            cold_resp = await self.http.request(
+                last_step["method"],
+                last_step["url"],
+                json=last_step.get("payload"),
+                allow_redirects=False,
+                retries=1,
+            )
+            if cold_resp.status in (200, 201):
+                cold_ct = str(getattr(cold_resp, "headers", {}).get("content-type", "")).lower()
+                if "text/html" in cold_ct or cold_resp.text().lstrip()[:50].lower().startswith(("<!doctype", "<html")):
+                    return None
+        except Exception:
+            pass
+
+        # Reset state and execute only step 1
+        self.state = WorkflowState()
         try:
             response1 = await self.http.request(
                 first_step["method"],
                 first_step["url"],
                 json=first_step.get("payload"),
+                allow_redirects=False,
                 retries=1,
             )
             self.state.cookies.update(response1.cookies)
@@ -166,11 +183,18 @@ class StatefulScanner:
                 last_step["url"],
                 json=last_step.get("payload"),
                 cookies=self.state.cookies,
+                allow_redirects=False,
                 retries=1,
             )
 
-            # If the final step succeeds without the intermediate steps, it's a bypass
-            if response_final.status in (200, 201):
+            body_final = response_final.text()
+            final_ct = str(getattr(response_final, "headers", {}).get("content-type", "")).lower()
+            is_html = "text/html" in final_ct or body_final.lstrip()[:100].lower().startswith(("<!doctype", "<html"))
+            lower_b = body_final.lower()
+            is_rejection = any(w in lower_b for w in ("error", "unauthorized", "forbidden", "missing", "invalid", "required"))
+
+            # If the final step succeeds cleanly with non-HTML/non-error output without intermediate steps
+            if response_final.status in (200, 201) and not is_html and not is_rejection:
                 return {
                     "id": "WORKFLOW-BYPASS",
                     "title": "Stateful Workflow Bypass (Forced Browsing)",

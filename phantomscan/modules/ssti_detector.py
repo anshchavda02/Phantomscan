@@ -74,8 +74,8 @@ class SSTIDetector:
 
     async def _send_probe(
         self, target: InjectionTarget, param: str, payload: str
-    ) -> tuple[str, int, str]:
-        """Send a probe payload and return (response_body, status, tested_url)."""
+    ) -> tuple[str, int, dict[str, str], str]:
+        """Send a probe payload and return (response_body, status, headers, tested_url)."""
         import aiohttp as _aiohttp
 
         if target.method == "POST":
@@ -88,7 +88,7 @@ class SSTIDetector:
                 retries=1,
                 timeout=_aiohttp.ClientTimeout(total=8),
             )
-            return resp.text(), resp.status, f"{target.url} [POST: {param}={payload}]"
+            return resp.text(), resp.status, getattr(resp, "headers", {}) or {}, f"{target.url} [POST: {param}={payload}]"
         else:
             query_params = dict(target.all_params)
             query_params[param] = payload
@@ -104,15 +104,15 @@ class SSTIDetector:
                 retries=1,
                 timeout=_aiohttp.ClientTimeout(total=8),
             )
-            return resp.text(), resp.status, full_url
+            return resp.text(), resp.status, getattr(resp, "headers", {}) or {}, full_url
 
     async def _test_ssti(
         self, target: InjectionTarget, param: str, original_value: str
     ) -> Optional[dict[str, Any]]:
         import aiohttp as _aiohttp
+        import re as _re
 
-        # Step 1: Capture baseline
-        baseline_body = ""
+        # Step 1: Capture baseline (fail closed if baseline request fails or hits WAF/5xx)
         try:
             if target.method == "POST":
                 form_data = dict(target.hidden_fields)
@@ -131,15 +131,24 @@ class SSTIDetector:
                     timeout=_aiohttp.ClientTimeout(total=8),
                 )
             baseline_body = baseline_resp.text()
+            baseline_headers = getattr(baseline_resp, "headers", {}) or {}
+            if baseline_resp.status >= 500 or is_waf_block_page(baseline_body, baseline_resp.status, baseline_headers):
+                return None
         except Exception:
-            pass
+            return None
+
+        def _has_eval(body: str, val: str, is_numeric: bool) -> bool:
+            if is_numeric:
+                return bool(_re.search(rf"(?<!\d){_re.escape(val)}(?!\d)", body))
+            return val in body
 
         for template_fmt, calc_type in SSTI_TEMPLATES:
             try:
                 # Generate unique multi-digit random operands (product: 5-6 digits)
                 a1 = random.randint(113, 987)
                 b1 = random.randint(113, 987)
-                if "{a}*{b}" in calc_type:
+                is_numeric = "{a}*{b}" in calc_type
+                if is_numeric:
                     payload1 = template_fmt.format(a=a1, b=b1)
                     expected1 = str(a1 * b1)
                 else:
@@ -148,8 +157,8 @@ class SSTIDetector:
                     payload1 = template_fmt.format(a=s_token)
                     expected1 = s_token * 3
 
-                body1, status1, test_url1 = await self._send_probe(target, param, payload1)
-                if is_waf_block_page(body1, status1):
+                body1, status1, hdrs1, test_url1 = await self._send_probe(target, param, payload1)
+                if status1 >= 500 or is_waf_block_page(body1, status1, hdrs1):
                     continue
 
                 # If the payload was reflected verbatim without evaluation, it's NOT SSTI
@@ -157,14 +166,14 @@ class SSTIDetector:
                     continue
 
                 # Check if evaluated result appears in response but was absent from baseline
-                if expected1 in body1 and expected1 not in baseline_body:
+                if _has_eval(body1, expected1, is_numeric) and expected1 not in baseline_body:
                     # Phase 2: Confirmation probe with different operands to prevent random collision
                     a2 = random.randint(113, 987)
                     b2 = random.randint(113, 987)
                     while a2 * b2 == a1 * b1:
                         a2 = random.randint(113, 987)
 
-                    if "{a}*{b}" in calc_type:
+                    if is_numeric:
                         payload2 = template_fmt.format(a=a2, b=b2)
                         expected2 = str(a2 * b2)
                     else:
@@ -172,12 +181,12 @@ class SSTIDetector:
                         payload2 = template_fmt.format(a=s_token2)
                         expected2 = s_token2 * 3
 
-                    body2, status2, test_url2 = await self._send_probe(target, param, payload2)
-                    if is_waf_block_page(body2, status2) or payload2 in body2:
+                    body2, status2, hdrs2, test_url2 = await self._send_probe(target, param, payload2)
+                    if status2 >= 500 or is_waf_block_page(body2, status2, hdrs2) or payload2 in body2:
                         continue
 
                     # Confirmed only if secondary distinct evaluation also succeeded
-                    if expected2 in body2 and expected2 not in baseline_body:
+                    if _has_eval(body2, expected2, is_numeric) and expected2 not in baseline_body:
                         return {
                             "id": "SSTI-INJECTION",
                             "title": f"Server-Side Template Injection (SSTI): Parameter '{param}'",

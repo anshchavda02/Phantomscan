@@ -19,9 +19,13 @@ requests:
       - type: word
         words:
           - "<configuration>"
+        part: body
+      - type: word
+        words:
           - "connectionStrings"
           - "<appSettings>"
           - "<system.webServer>"
+          - "<system.web>"
         condition: or
         part: body
       - type: word

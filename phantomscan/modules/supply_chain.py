@@ -13,41 +13,42 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # Specific vendor tokens first
-    (re.compile(r"sk-proj-[a-zA-Z0-9_-]{20,}"), "OpenAI Project API Key"),
-    (re.compile(r"sk-ant-api03-[a-zA-Z0-9_-]{20,}"), "Anthropic Claude API Key"),
-    (re.compile(r"AIzaSy[a-zA-Z0-9_-]{33}"), "Google AI API Key"),
-    (re.compile(r"sb_secret_[a-zA-Z0-9]{20,}"), "Supabase Secret Key"),
-    (re.compile(r"gsk_[a-zA-Z0-9]{20,}"), "Groq API Key"),
-    (re.compile(r"deepseek[_-]?api[_-]?key[\"\s]*[:=][\"\s]*([a-zA-Z0-9]{32,})", re.I), "DeepSeek API Key"),
-    (re.compile(r"re_[a-zA-Z0-9_]{20,}"), "Resend API Key"),
-    (re.compile(r"hf_[a-zA-Z0-9]{34,}"), "HuggingFace Access Token"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key ID"),
-    (re.compile(r"ghp_[a-zA-Z0-9]{36}"), "GitHub Personal Token"),
-    (re.compile(r"gho_[a-zA-Z0-9]{36}"), "GitHub OAuth Token"),
-    (re.compile(r"xox[baprs]-[0-9a-zA-Z]{10,48}"), "Slack Token"),
-    (re.compile(r"sk_live_[0-9a-zA-Z]{24,}"), "Stripe Live Secret Key"),
-    (re.compile(r"sk_test_[0-9a-zA-Z]{24,}"), "Stripe Test Secret Key"),
-    (re.compile(r"sq0atp-[0-9A-Za-z\-_]{22}"), "Square OAuth Token"),
+    # Specific vendor tokens first (word/token bounded to prevent identifier substrings)
+    (re.compile(r"\bsk-proj-[a-zA-Z0-9_-]{20,}\b"), "OpenAI Project API Key"),
+    (re.compile(r"\bsk-ant-api03-[a-zA-Z0-9_-]{20,}\b"), "Anthropic Claude API Key"),
+    (re.compile(r"\bAIzaSy[a-zA-Z0-9_-]{33}\b"), "Google AI API Key"),
+    (re.compile(r"\bsb_secret_[a-zA-Z0-9]{20,}\b"), "Supabase Secret Key"),
+    (re.compile(r"\bgsk_[a-zA-Z0-9]{20,}\b"), "Groq API Key"),
+    (re.compile(r'deepseek[_-]?api[_-]?key["\s]*[:=]["\s]*([a-zA-Z0-9]{32,})', re.I), "DeepSeek API Key"),
+    (re.compile(r"""["'`]\s*(re_[a-zA-Z0-9_]{24,})\s*["'`]"""), "Resend API Key"),
+    (re.compile(r"\bhf_[a-zA-Z0-9]{34,}\b"), "HuggingFace Access Token"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
+    (re.compile(r"\bghp_[a-zA-Z0-9]{36}\b"), "GitHub Personal Token"),
+    (re.compile(r"\bgho_[a-zA-Z0-9]{36}\b"), "GitHub OAuth Token"),
+    (re.compile(r"\bxox[baprs]-[0-9a-zA-Z-]{10,48}\b"), "Slack Token"),
+    (re.compile(r"\bsk_live_[0-9a-zA-Z]{24,}\b"), "Stripe Live Secret Key"),
+    (re.compile(r"\bsk_test_[0-9a-zA-Z]{24,}\b"), "Stripe Test Secret Key"),
+    (re.compile(r"\bsq0atp-[0-9A-Za-z\-_]{22}\b"), "Square OAuth Token"),
     (re.compile(r"""\b(?:bearer|auth[_-]?token|access[_-]?token)\b\s*[:=]\s*["']([A-Za-z0-9_\-.]{25,})["']""", re.I), "Bearer Token"),
-    (re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "JWT Token"),
-    (re.compile(r"AIza[0-9A-Za-z\-_]{35}"), "Google Public API Key"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "JWT Token"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), "Google Public API Key"),
 
-    # Generic secret and password patterns last
-    (re.compile(r"(?:secret|private[_-]?key)[\"'\s]*[:=][\"'\s]*[\"']?([A-Za-z0-9_\-]{20,})", re.I), "Secret Key"),
-    (re.compile(r"""(?<!\.)\b(?:[a-zA-Z0-9_]+_)?(?:password|passwd|pwd)\b\s*[:=]\s*["']([^"'`;,\r\n{}]{8,})["']""", re.I), "Password"),
-    (re.compile(r"(?:api[_-]?key|apikey)[\"'\s]*[:=][\"'\s]*[\"']?([A-Za-z0-9_\-]{20,})", re.I), "API Key"),
+    # Generic secret and password patterns last (require quotes for generic values)
+    (re.compile(r"""\b(?:secret|private[_-]?key)\b\s*[:=]\s*["']([A-Za-z0-9_\-+/=]{20,})["']""", re.I), "Secret Key"),
+    (re.compile(r"""(?<!\.)\b(?:[a-zA-Z0-9_]+_)?(?:password|passwd|pwd)\b\s*[:=]\s*["']([^"'`;,\r\n{}\s]{8,})["']""", re.I), "Password"),
+    (re.compile(r"""\b(?:api[_-]?key|apikey)\b\s*[:=]\s*["']([A-Za-z0-9_\-]{20,})["']""", re.I), "API Key"),
 ]
 
+# Require explicit filename/delimiter/prefixed 'v' so prose like "React 2.0" or "Bootstrap 5" does not match.
 _KNOWN_LIBRARIES: dict[str, re.Pattern[str]] = {
-    "jQuery": re.compile(r"\bjquery(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "Angular": re.compile(r"\bangular(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "AngularJS": re.compile(r"\bangular(?:\.js|js)(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "React": re.compile(r"\breact(?:\.production)?(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "Vue.js": re.compile(r"\bvue(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "Bootstrap": re.compile(r"\bbootstrap(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "Lodash": re.compile(r"\blodash(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
-    "Moment.js": re.compile(r"\bmoment(?:[.\-/]|\s+)?v?(\d+(?:\.\d+)+)", re.I),
+    "jQuery": re.compile(r"\bjquery(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Angular": re.compile(r"\bangular(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "AngularJS": re.compile(r"\bangular(?:\.js|js)(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "React": re.compile(r"\breact(?:\.production(?:\.min)?)?(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Vue.js": re.compile(r"\bvue(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Bootstrap": re.compile(r"\bbootstrap(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Lodash": re.compile(r"\blodash(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Moment.js": re.compile(r"\bmoment(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
 }
 
 _VULNERABLE_LIBRARIES: dict[str, list[dict[str, Any]]] = {
@@ -204,22 +205,38 @@ class SupplyChainAnalyzer:
     def _check_missing_sri(
         self, html: str, target: str
     ) -> list[dict[str, Any]]:
+        from urllib.parse import urlparse
         findings: list[dict[str, Any]] = []
         no_sri_scripts: list[str] = []
+        clean_html = re.sub(r"<!--.*?-->", "", html, flags=re.S)
+        target_host = (urlparse(target).hostname or "").lower()
 
         for match in re.finditer(
-            r'<script[^>]+src=["\']([^"\']+)["\'][^>]*>', html, re.I
+            r'<script[^>]+src=["\']([^"\']+)["\'][^>]*>', clean_html, re.I
         ):
             tag = match.group(0)
             src = match.group(1)
-            # Only check external CDN scripts (not same-origin)
-            # Skip dynamic consent/tag management/analytics stubs that do not support static SRI hashes
-            src_lower = src.lower()
-            if any(stub in src_lower for stub in ("cookielaw.org", "onetrust.com", "cookiebot.com", "googletagmanager.com", "segment.com", "hotjar.com")):
+            if src.startswith("//"):
+                src_abs = "https:" + src
+            elif src.startswith("/"):
+                src_abs = target.rstrip("/") + src
+            else:
+                src_abs = src
+            src_host = (urlparse(src_abs).hostname or "").lower()
+            # Only check genuinely external third-party CDN scripts (never same-origin or /cdn-cgi/)
+            if not src_host or src_host == target_host:
                 continue
-            if ("cdn" in src_lower or "unpkg" in src_lower
-                or "jsdelivr" in src_lower or "cdnjs" in src_lower
-                or "cloudflare" in src_lower):
+            src_lower = src_abs.lower()
+            if (
+                "/cdn-cgi/" in src_lower
+                or "challenges.cloudflare.com" in src_lower
+                or "cloudflareinsights.com" in src_lower
+                or any(stub in src_lower for stub in ("cookielaw.org", "onetrust.com", "cookiebot.com", "googletagmanager.com", "segment.com", "hotjar.com"))
+            ):
+                continue
+            if ("cdn" in src_host or "unpkg" in src_host
+                or "jsdelivr" in src_host or "cdnjs" in src_host
+                or "cloudflare" in src_host):
                 if "integrity=" not in tag.lower():
                     no_sri_scripts.append(src)
 
@@ -386,8 +403,24 @@ class SupplyChainAnalyzer:
                           "placeholder", "example", "your_api_key",
                           "insert_key_here", "xxx"):
                 return True
+            if any(p in lower for p in ("placeholder", "example", "changeme", "dummy", "fake", "your_")):
+                return True
             if len(match) < 8:
                 return True
+            if len(set(match)) <= 4:
+                return True
+            if secret_type == "JWT Token":
+                # Supabase public 'anon' JWTs are meant for client bundles when RLS is configured
+                try:
+                    import base64, json
+                    parts = match.split(".")
+                    if len(parts) >= 2:
+                        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+                        payload = json.loads(base64.urlsafe_b64decode(padded))
+                        if isinstance(payload, dict) and payload.get("role") == "anon":
+                            return True
+                except Exception:
+                    pass
             # Bearer Token FP: JavaScript variable/function names that contain
             # 'token' as a substring (e.g., validationToken, inputToken,
             # csrfTokenField, accessTokenExpiry) are code identifiers, not secrets.
@@ -422,6 +455,13 @@ class SupplyChainAnalyzer:
             if secret_type == "API Key":
                 # Google API keys starting with AIza are public client keys, classified separately
                 if match.startswith("AIza"):
+                    return True
+
+            if secret_type in ("Secret Key", "Password", "API Key"):
+                import math
+                prob = [match.count(c) / len(match) for c in set(match)]
+                entropy = -sum(p * math.log2(p) for p in prob if p > 0)
+                if entropy < 3.0:
                     return True
         return False
 

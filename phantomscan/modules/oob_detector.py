@@ -105,6 +105,7 @@ class OOBDetector:
             try:
                 await self.http.get(
                     url, params={param_name: callback_url},
+                    allow_redirects=False,
                     retries=1,
                 )
             except Exception:
@@ -114,6 +115,7 @@ class OOBDetector:
             try:
                 await self.http.post(
                     url, json={param_name: callback_url},
+                    allow_redirects=False,
                     retries=1,
                 )
             except Exception:
@@ -154,15 +156,20 @@ class OOBDetector:
     async def _test_blind_cmdi(
         self, target: str, params: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        import statistics as _stats
+        from phantomscan.modules.waf_detector import is_waf_block_page
+
         findings: list[dict[str, Any]] = []
 
         for param_info in params[:10]:
             url = param_info.get("url", target)
+            if not url:
+                continue
             param_name = param_info.get("name", "cmd")
 
-            # Establish baseline timing with a benign value
+            # Establish 3-sample statistical baseline timing with a benign value
             baseline_times: list[float] = []
-            for _ in range(2):
+            for _ in range(3):
                 try:
                     t0 = time.perf_counter()
                     resp = await self.http.get(
@@ -170,56 +177,69 @@ class OOBDetector:
                         retries=1,
                     )
                     elapsed = time.perf_counter() - t0
-                    if resp is not None:
+                    if resp is not None and not is_waf_block_page(resp.text(), resp.status, getattr(resp, "headers", None)):
                         baseline_times.append(elapsed)
                 except Exception:
                     pass
 
-            if len(baseline_times) < 1:
-                continue  # can't establish baseline for this URL
-            baseline_avg = sum(baseline_times) / len(baseline_times)
+            if len(baseline_times) < 2:
+                continue  # can't establish reliable baseline for this URL
+            baseline_avg = _stats.mean(baseline_times)
+            baseline_stdev = _stats.stdev(baseline_times) if len(baseline_times) > 1 else 0.5
+            threshold = max(4.5, baseline_avg + 4.0 + baseline_stdev * 2)
 
             for payload in _BLIND_CMDI_PAYLOADS:
-                try:
-                    t0 = time.perf_counter()
-                    resp = await self.http.get(
-                        url, params={param_name: payload},
-                        retries=1,
-                    )
-                    elapsed = time.perf_counter() - t0
-
-                    # Only count if we got an actual HTTP response (not a
-                    # timeout/connection error) AND the delay is significant
-                    # above baseline
-                    if (
-                        resp is not None
-                        and elapsed >= 4.5
-                        and elapsed >= baseline_avg + 3.5
-                    ):
-                        findings.append({
-                            "id": "BLIND-CMDI-TIME",
-                            "title": "Blind Command Injection (Time-Based)",
-                            "severity": "critical",
-                            "confidence": "medium",
-                            "category": "injection",
-                            "target": url,
-                            "evidence": (
-                                f"Parameter: {param_name}\n"
-                                f"Payload: {payload}\n"
-                                f"Baseline avg: {baseline_avg:.2f}s\n"
-                                f"Response delay: {elapsed:.2f}s "
-                                f"(expected ~5s for sleep command)"
-                            ),
-                            "recommendation": (
-                                "Never pass user input to OS commands. Use "
-                                "language-specific APIs instead of shell execution. "
-                                "CWE-78."
-                            ),
-                            "references": ["https://cwe.mitre.org/data/definitions/78.html"],
-                        })
+                confirmations = 0
+                last_elapsed = 0.0
+                for _attempt in range(2):
+                    try:
+                        t0 = time.perf_counter()
+                        resp = await self.http.get(
+                            url,
+                            params={param_name: payload},
+                            retries=1,
+                            timeout=max(10.0, threshold + 3.0),
+                        )
+                        elapsed = time.perf_counter() - t0
+                        if (
+                            resp is None
+                            or resp.status in (403, 429, 502, 503, 504)
+                            or is_waf_block_page(resp.text(), resp.status, getattr(resp, "headers", None))
+                        ):
+                            break
+                        if elapsed >= threshold and (elapsed - baseline_avg) >= 3.8:
+                            confirmations += 1
+                            last_elapsed = elapsed
+                            await asyncio.sleep(0.3)
+                        else:
+                            break
+                    except Exception:
                         break
-                except Exception:
-                    continue
+
+                if confirmations >= 2:
+                    findings.append({
+                        "id": "BLIND-CMDI-TIME",
+                        "title": "Blind Command Injection (Time-Based)",
+                        "severity": "critical",
+                        "confidence": "high",
+                        "category": "injection",
+                        "target": url,
+                        "verification_method": "active_confirmation",
+                        "evidence": (
+                            f"Parameter: {param_name}\n"
+                            f"Payload: {payload}\n"
+                            f"Baseline avg: {baseline_avg:.2f}s (stdev={baseline_stdev:.2f}s)\n"
+                            f"Reproduced response delay: {last_elapsed:.2f}s "
+                            f"(2/2 confirmations >= {threshold:.2f}s)"
+                        ),
+                        "recommendation": (
+                            "Never pass user input to OS commands. Use "
+                            "language-specific APIs instead of shell execution. "
+                            "CWE-78."
+                        ),
+                        "references": ["https://cwe.mitre.org/data/definitions/78.html"],
+                    })
+                    break
         return findings
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -228,15 +248,36 @@ class OOBDetector:
     def _extract_params(
         observations: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        from urllib.parse import urlparse, parse_qs
         params: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add_param(url: str, pname: str) -> None:
+            key = (url.split("?")[0], pname)
+            if key not in seen and len(params) < 30:
+                seen.add(key)
+                params.append({"url": url, "name": pname})
+
+        base_url = ""
+        # 1. Prioritize real query parameters from crawled URLs
         for obs in observations:
             name = str(obs.get("name", ""))
             val = obs.get("value", "")
-            if "http_url" in name and isinstance(val, str):
-                # Add common test parameter names for the URL
-                for p in ("q", "search", "id", "page", "url", "file", "path",
-                           "cmd", "input", "data", "query", "name"):
-                    params.append({"url": val, "name": p})
+            if "http_url" in name and isinstance(val, str) and not base_url:
+                base_url = val
+            if name in ("parameterized_urls", "discovered_urls") and isinstance(val, list):
+                for u in val:
+                    if isinstance(u, str) and "?" in u:
+                        qs = parse_qs(urlparse(u).query, keep_blank_values=True)
+                        for p in qs:
+                            add_param(u, p)
+
+        # 2. Fallback common test parameter names on base URL
+        if base_url:
+            for p in ("q", "search", "id", "page", "url", "file", "path",
+                       "cmd", "input", "data", "query", "name"):
+                add_param(base_url, p)
+
         if not params:
             return [{"url": "", "name": "q"}]
         return params

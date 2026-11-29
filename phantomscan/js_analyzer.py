@@ -58,6 +58,18 @@ _SECRET_PATTERNS = [
 ]
 
 
+def _shannon_entropy(s: str) -> float:
+    """Compute Shannon entropy in bits per character."""
+    if not s:
+        return 0.0
+    import math
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(s)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
 def _mask_secret(val: str) -> str:
     """Mask secret token according to Rule 6.3 (First 8 chars + '***')."""
     s = str(val).strip()
@@ -86,7 +98,12 @@ def _load_secret_patterns() -> list[tuple[re.Pattern, str, str]]:
                     sev = entry.get("severity", "high")
                     if reg:
                         try:
-                            case_sensitive_prefixes = ("re_", "hf_", "sk_live_", "sk_test_", "rk_live_", "ghp_", "github_pat_", "AIza")
+                            case_sensitive_prefixes = (
+                                "re_", "hf_", "sk-", "sk_live_", "sk_test_", "rk_live_",
+                                "ghp_", "gho_", "github_pat_", "glpat-", "AIza", "AKIA",
+                                "ASIA", "AC[", "SK[", "gsk_", "pplx-", "xai-", "fw_",
+                                "r8_", "sb_", "xox", "SG\\.", "dop_v1_", "npm_", "phc_", "rzp_",
+                            )
                             flags = 0 if any(p in reg for p in case_sensitive_prefixes) else re.IGNORECASE
                             compiled = re.compile(reg, flags)
                             label = f"{vendor} {stype}".strip()
@@ -135,16 +152,29 @@ class JSRouteExtractor:
 
         log.info("Discovered %d JavaScript bundle(s) in %s", len(script_srcs), base)
 
-        # Also analyze inline script tags from the initial HTML
+        # Also analyze inline script tags from HTML, or full body if raw JS was passed directly
         scripts_to_fetch = list(script_srcs)[: self.max_scripts]
-        js_contents: list[tuple[str, str]] = [("inline_html", html_body)]
+        body_prefix = (html_body or "")[:600].lower()
+        is_html_doc = "<html" in body_prefix or "<!doctype" in body_prefix
+        if is_html_doc:
+            inline_blocks = re.findall(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", html_body, re.IGNORECASE)
+            inline_code = "\n".join(b.strip() for b in inline_blocks if b and b.strip())
+            js_contents: list[tuple[str, str]] = [("inline_html", inline_code)] if inline_code else []
+        else:
+            js_contents = [("inline_html", html_body)] if html_body else []
 
-        # Fetch scripts concurrently
+        # Fetch scripts concurrently (rejecting HTML SPA catch-all responses)
         async def fetch_js(url: str) -> tuple[str, str] | None:
             try:
                 res = await self.http.get(url, retries=1)
                 if res.status == 200 and res.body:
-                    return (url, res.text())
+                    ct = str((getattr(res, "headers", {}) or {}).get("content-type", "")).lower()
+                    if "text/html" in ct:
+                        return None
+                    txt = res.text()
+                    if txt[:200].lstrip().lower().startswith(("<!doctype", "<html")):
+                        return None
+                    return (url, txt)
             except Exception as exc:
                 log.debug("Failed to fetch JS bundle %s: %s", url, exc)
             return None
@@ -194,9 +224,19 @@ class JSRouteExtractor:
             for pattern, sec_name, severity in self.secret_patterns:
                 for sm in pattern.finditer(content):
                     secret_val = (sm.group(sm.lastindex) if sm.lastindex else sm.group(0)).strip().strip("\"'`")
-                    # Skip common test/dummy values
-                    if secret_val.lower() in {"null", "undefined", "true", "false", "test", "your_key_here", "example"}:
+                    # Skip common test/dummy/placeholder values
+                    val_low = secret_val.lower()
+                    if val_low in {"null", "undefined", "true", "false", "test", "your_key_here", "example", "placeholder"}:
                         continue
+                    if any(ph in val_low for ph in ("your_", "placeholder", "insert_", "changeme", "<your", "xxxx")):
+                        continue
+
+                    sec_name_lower = sec_name.lower()
+
+                    # Generic pattern noise filtering: reject low-entropy / UI prose / env-name placeholders
+                    if any(g in sec_name_lower for g in ("exposed api key", "generic api key", "generic secret", "exposed auth secret")):
+                        if " " in secret_val or _shannon_entropy(secret_val) < 3.2:
+                            continue
 
                     # Filter out English PascalCase/camelCase identifiers starting with re_ (e.g., re_MicrosoftTeamsApp)
                     if secret_val.startswith("re_"):
@@ -208,7 +248,18 @@ class JSRouteExtractor:
                         continue
                     seen_secret_values.add(secret_val)
 
-                    sec_name_lower = sec_name.lower()
+                    # Supabase JWT role check: skip or downgrade intentionally public role="anon" keys
+                    if "supabase" in sec_name_lower and "jwt" in sec_name_lower:
+                        try:
+                            import base64
+                            jwt_parts = secret_val.split(".")
+                            if len(jwt_parts) >= 2:
+                                padded = jwt_parts[1] + "=" * ((4 - len(jwt_parts[1]) % 4) % 4)
+                                claims = json.loads(base64.urlsafe_b64decode(padded))
+                                if isinstance(claims, dict) and claims.get("role") == "anon":
+                                    severity = "info"
+                        except Exception:
+                            pass
 
                     # Context validation: Google API Keys are public client identifiers unless
                     # explicit AI-specific context (Gemini, Vertex) is present.

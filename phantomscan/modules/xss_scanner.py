@@ -234,6 +234,15 @@ class XSSScanner:
                     test_evidence_url = test_url
 
                 body = response.text()
+                resp_headers = getattr(response, "headers", {}) or {}
+                if is_waf_block_page(body, getattr(response, "status", 200), resp_headers):
+                    continue
+                resp_ct = str(
+                    getattr(response, "content_type", "")
+                    or (resp_headers.get("content-type", "") if isinstance(resp_headers, dict) else "")
+                ).lower()
+                if ("application/json" in resp_ct or "text/plain" in resp_ct) and "html" not in resp_ct:
+                    continue
 
                 # Check if the payload appears UNENCODED in the response
                 if self._is_reflected_not_encoded(payload, body, baseline_body):
@@ -362,7 +371,14 @@ class XSSScanner:
                             )
 
                         body = response.text()
-                        if is_waf_block_page(body, response.status):
+                        resp_headers = getattr(response, "headers", {}) or {}
+                        if is_waf_block_page(body, response.status, resp_headers):
+                            continue
+                        resp_ct = str(
+                            getattr(response, "content_type", "")
+                            or (resp_headers.get("content-type", "") if isinstance(resp_headers, dict) else "")
+                        ).lower()
+                        if ("application/json" in resp_ct or "text/plain" in resp_ct) and "html" not in resp_ct:
                             continue
 
                         if self._is_reflected_not_encoded(payload, body):
@@ -471,7 +487,7 @@ class XSSScanner:
             if not action.startswith("http"):
                 action = f"{base}/{action.lstrip('/')}"
             method = form.get("method", "POST").upper()
-            fields = form.get("fields", [])
+            fields = form.get("fields") or form.get("inputs") or []
 
             unique_id = uuid.uuid4().hex[:8]
             marker = f"psxss{unique_id}"
@@ -535,8 +551,10 @@ class XSSScanner:
                     )
                     post_body = post_resp.text()
 
-                # Check reflection in POST response
-                reflected_in_post = is_reflected_unencoded(payload, post_body) or marker in post_body
+                # Check unencoded HTML/script reflection in POST response
+                post_ct = str(getattr(post_resp, "content_type", "") or getattr(post_resp, "headers", {}).get("content-type", "")).lower()
+                is_post_json = "application/json" in post_ct and "html" not in post_ct
+                reflected_in_post = (not is_post_json) and is_reflected_unencoded(payload, post_body)
 
                 # Step 2: Fetch the view page
                 view_resp = await self.http.get(
@@ -545,8 +563,10 @@ class XSSScanner:
                     timeout=_aiohttp.ClientTimeout(total=8),
                 )
                 body = view_resp.text()
+                view_ct = str(getattr(view_resp, "content_type", "") or getattr(view_resp, "headers", {}).get("content-type", "")).lower()
+                is_view_json = "application/json" in view_ct and "html" not in view_ct
 
-                reflected_in_get = is_reflected_unencoded(payload, body) or marker in body
+                reflected_in_get = (not is_view_json) and is_reflected_unencoded(payload, body)
 
                 if reflected_in_post or reflected_in_get:
                     display_action = action if len(action) <= 80 else action[:77] + "..."

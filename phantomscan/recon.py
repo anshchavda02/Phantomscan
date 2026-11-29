@@ -620,6 +620,10 @@ async def fetch_headers(
         # WAF challenge/block responses are edge interception pages, not application server responses.
         # Do not flag missing application defensive headers (HSTS, CSP, etc.) on edge challenge pages.
         findings = []
+    elif result.status >= 400 or result.status in (204, 304):
+        # Gateway/error/empty responses (404, 502, 503, 204) reflect proxy/error handlers,
+        # not application-level defensive header or session cookie policy.
+        findings = []
     else:
         findings = analyze_security_headers(result.url, result.headers, body_text)
         findings.extend(analyze_cookies(result.url, result.raw_set_cookies))
@@ -721,167 +725,173 @@ async def deep_analyze_web(
 
         # ── Fetch the main page for body analysis ─────────────────────────────
         try:
+            from phantomscan.modules.waf_detector import is_waf_block_page as _is_waf
             main_url = base_url if (parsed.path and parsed.path != "/") else (web_root + "/")
             main = await client.get(main_url, retries=1)
             body = main.text()
             headers = main.headers
+            main_is_waf_or_err = main.status >= 500 or _is_waf(body, main.status, headers)
 
-            # CORS analysis
-            cors_origin = headers.get("access-control-allow-origin", "")
-            is_waf_cors = (
-                "x-amzn-waf-action" in {k.lower() for k in headers}
-                or headers.get("access-control-expose-headers") == "x-amzn-waf-action"
-                or headers.get("cf-mitigated") == "challenge"
-            )
-            if cors_origin == "*" and not is_waf_cors:
-                cors_creds = headers.get("access-control-allow-credentials", "false").lower()
-                if cors_creds == "true":
-                    findings.append(
-                        Finding(
-                            id="CORS-WILDCARD-WITH-CREDENTIALS",
-                            title="CORS wildcard with credentials enabled",
-                            severity="high",
-                            confidence="high",
-                            category="web",
-                            target=base,
-                            evidence=(
-                                f"Access-Control-Allow-Origin: {cors_origin}\n"
-                                f"Access-Control-Allow-Credentials: {cors_creds}"
-                            ),
-                            recommendation="Restrict CORS to specific trusted origins rather than using wildcard.",
-                        )
-                    )
-                else:
-                    # Suppress CORS wildcard on public root/marketing pages
-                    # (e.g. /, /en-in/, /about/) — standard CDN behavior, not a vuln
-                    _path = parsed.path.strip("/").lower()
-                    _is_public_root = (
-                        not _path
-                        or re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", _path)  # /en, /en-us, /en-in
-                        or _path in ("about", "contact", "products", "blog", "home")
-                    )
-                    if not _is_public_root:
+            if not main_is_waf_or_err:
+                # CORS analysis
+                cors_origin = headers.get("access-control-allow-origin", "")
+                is_waf_cors = (
+                    "x-amzn-waf-action" in {k.lower() for k in headers}
+                    or "x-amzn-waf-action" in str(headers.get("access-control-expose-headers", "")).lower()
+                    or headers.get("cf-mitigated") == "challenge"
+                )
+                if cors_origin == "*" and not is_waf_cors and main.status < 400:
+                    cors_creds = headers.get("access-control-allow-credentials", "false").lower()
+                    if cors_creds == "true":
                         findings.append(
                             Finding(
-                                id="CORS-WILDCARD-ORIGIN",
-                                title="CORS Wildcard Origin Advertised",
-                                severity="low",
+                                id="CORS-WILDCARD-WITH-CREDENTIALS",
+                                title="CORS wildcard with credentials enabled",
+                                severity="high",
                                 confidence="high",
                                 category="web",
                                 target=base,
-                                evidence=f"Access-Control-Allow-Origin: {cors_origin}",
-                                recommendation="Restrict CORS to specific trusted domains.",
+                                evidence=(
+                                    f"Access-Control-Allow-Origin: {cors_origin}\n"
+                                    f"Access-Control-Allow-Credentials: {cors_creds}"
+                                ),
+                                recommendation="Restrict CORS to specific trusted origins rather than using wildcard.",
                             )
                         )
+                    else:
+                        # Suppress CORS wildcard on public root/marketing pages
+                        # (e.g. /, /en-in/, /about/) — standard CDN behavior, not a vuln
+                        _path = parsed.path.strip("/").lower()
+                        _is_public_root = (
+                            not _path
+                            or re.fullmatch(r"[a-z]{2}(-[a-z]{2})?", _path)  # /en, /en-us, /en-in
+                            or _path in ("about", "contact", "products", "blog", "home", "pricing", "docs", "features")
+                        )
+                        if not _is_public_root and ("json" in str(headers.get("content-type", "")).lower() or "/api" in _path):
+                            findings.append(
+                                Finding(
+                                    id="CORS-WILDCARD-ORIGIN",
+                                    title="CORS Wildcard Origin Advertised",
+                                    severity="low",
+                                    confidence="high",
+                                    category="web",
+                                    target=base,
+                                    evidence=f"Access-Control-Allow-Origin: {cors_origin}",
+                                    recommendation="Restrict CORS to specific trusted domains.",
+                                )
+                            )
 
-
-            # Server version disclosure
-            server = headers.get("server", "")
-            if server and re.search(r"\d+\.\d+", server):
-                findings.append(
-                    Finding(
-                        id="SERVER-VERSION-DISCLOSED",
-                        title="Web server version disclosed in response header",
-                        severity="low",
-                        confidence="high",
-                        category="web",
-                        target=base,
-                        evidence=f"Server: {server}",
-                        recommendation="Remove the version number from the Server header in your web server configuration.",
+                # Server version disclosure (ignore generic OS/protocol tokens like Microsoft-HTTPAPI/2.0 or HTTP/1.1)
+                server = headers.get("server", "")
+                if server and re.search(r"\d+\.\d+", server) and not re.fullmatch(r"(?:Microsoft-HTTPAPI|HTTP)/[\d.]+", server.strip(), re.I):
+                    findings.append(
+                        Finding(
+                            id="SERVER-VERSION-DISCLOSED",
+                            title="Web server version disclosed in response header",
+                            severity="low",
+                            confidence="high",
+                            category="web",
+                            target=base,
+                            evidence=f"Server: {server}",
+                            recommendation="Remove the version number from the Server header in your web server configuration.",
+                        )
                     )
-                )
 
-            # X-Powered-By disclosure
-            powered = headers.get("x-powered-by", "")
-            if powered:
-                findings.append(
-                    Finding(
-                        id="XPOWEREDBY-DISCLOSED",
-                        title="X-Powered-By header reveals technology stack",
-                        severity="info",
-                        confidence="high",
-                        category="web",
-                        target=base,
-                        evidence=f"X-Powered-By: {powered}",
-                        recommendation="Remove the X-Powered-By header to reduce fingerprinting surface.",
+                # X-Powered-By disclosure
+                powered = headers.get("x-powered-by", "")
+                if powered:
+                    findings.append(
+                        Finding(
+                            id="XPOWEREDBY-DISCLOSED",
+                            title="X-Powered-By header reveals technology stack",
+                            severity="info",
+                            confidence="high",
+                            category="web",
+                            target=base,
+                            evidence=f"X-Powered-By: {powered}",
+                            recommendation="Remove the X-Powered-By header to reduce fingerprinting surface.",
+                        )
                     )
-                )
 
-            # Verbose framework error disclosure on main page
-            if re.search(r"Server Error in '.*?' Application", body, re.I) or (
-                "Version Information: Microsoft .NET Framework" in body and "ASP.NET Version" in body
-            ):
-                findings.append(
-                    Finding(
-                        id="ASP.NET-CUSTOM-ERRORS-DISABLED",
-                        title="ASP.NET Custom Errors Disabled (Verbose Error Disclosure)",
-                        severity="medium",
-                        confidence="high",
-                        category="misconfiguration",
-                        target=base,
-                        cwe="CWE-209",
-                        owasp_category="A05:2021-Security_Misconfiguration",
-                        evidence="ASP.NET detailed yellow screen error message with framework versions disclosed in HTTP response.",
-                        recommendation="Set <customErrors mode=\"On\" /> or mode=\"RemoteOnly\" in web.config.",
+                # Verbose framework error disclosure on main page
+                if re.search(r"Server Error in '.*?' Application", body, re.I) or (
+                    "Version Information: Microsoft .NET Framework" in body and "ASP.NET Version" in body
+                ):
+                    findings.append(
+                        Finding(
+                            id="ASP.NET-CUSTOM-ERRORS-DISABLED",
+                            title="ASP.NET Custom Errors Disabled (Verbose Error Disclosure)",
+                            severity="medium",
+                            confidence="high",
+                            category="misconfiguration",
+                            target=base,
+                            cwe="CWE-209",
+                            owasp_category="A05:2021-Security_Misconfiguration",
+                            evidence="ASP.NET detailed yellow screen error message with framework versions disclosed in HTTP response.",
+                            recommendation="Set <customErrors mode=\"On\" /> or mode=\"RemoteOnly\" in web.config.",
+                        )
                     )
-                )
 
-            # PHP error disclosure
-            if re.search(
-                r"(error|exception|stack.?trace|fatal|warning).*?(in|at|on)\s+[/\\][\w/\\.-]+\.php",
-                body, re.I,
-            ):
-                findings.append(
-                    Finding(
-                        id="PHP-ERROR-DISCLOSURE",
-                        title="PHP error message discloses file paths",
-                        severity="medium",
-                        confidence="high",
-                        category="web",
-                        target=base,
-                        cwe="CWE-209",
-                        owasp_category="A05:2021-Security_Misconfiguration",
-                        evidence="PHP error or exception message found in HTTP response body.",
-                        recommendation="Set display_errors=Off in php.ini and log errors to a file.",
+                # PHP error disclosure (require structured PHP error framing with line number)
+                if re.search(
+                    r"(?:Fatal error|Parse error|Warning|Notice|Uncaught [A-Za-z0-9_\\]+):\s+[^\n]+?\s+(?:in|on)\s+[/\\][\w/\\.-]+\.php(?::|\s+on\s+line\s+)\d+",
+                    body, re.I,
+                ):
+                    findings.append(
+                        Finding(
+                            id="PHP-ERROR-DISCLOSURE",
+                            title="PHP error message discloses file paths",
+                            severity="medium",
+                            confidence="high",
+                            category="web",
+                            target=base,
+                            cwe="CWE-209",
+                            owasp_category="A05:2021-Security_Misconfiguration",
+                            evidence="PHP error or exception message found in HTTP response body.",
+                            recommendation="Set display_errors=Off in php.ini and log errors to a file.",
+                        )
                     )
-                )
 
-            # Generic Stack Trace / Debug Mode Disclosure
-            if re.search(r"(Traceback \(most recent call last\)|System\.Web\.HttpException|Exception Details:|Stack Trace:\s*\[|java\.lang\.\w+Exception)", body, re.I):
-                findings.append(
-                    Finding(
-                        id="STACK-TRACE-DISCLOSURE",
-                        title="Application Stack Trace Disclosed in Response",
-                        severity="medium",
-                        confidence="high",
-                        category="misconfiguration",
-                        target=base,
-                        cwe="CWE-209",
-                        owasp_category="A05:2021-Security_Misconfiguration",
-                        evidence="Application stack trace or debug traceback detected in HTTP response body.",
-                        recommendation="Disable debug mode in production and configure generic error pages.",
+                # Generic Stack Trace / Debug Mode Disclosure (strip script/style blocks first)
+                _visible_body = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", body, flags=re.I | re.S)
+                if re.search(
+                    r"(Traceback \(most recent call last\):\s*\n\s*File \"|System\.Web\.HttpException|at [A-Za-z0-9_.$]+\([A-Za-z0-9_.]+\.java:\d+\))",
+                    _visible_body,
+                ):
+                    findings.append(
+                        Finding(
+                            id="STACK-TRACE-DISCLOSURE",
+                            title="Application Stack Trace Disclosed in Response",
+                            severity="medium",
+                            confidence="high",
+                            category="misconfiguration",
+                            target=base,
+                            cwe="CWE-209",
+                            owasp_category="A05:2021-Security_Misconfiguration",
+                            evidence="Application stack trace or debug traceback detected in HTTP response body.",
+                            recommendation="Disable debug mode in production and configure generic error pages.",
+                        )
                     )
-                )
 
-            # Directory listing detection
-            if re.search(
-                r"(<title>Index of|Directory listing for|\[To Parent Directory\])",
-                body, re.I,
-            ):
-                findings.append(
-                    Finding(
-                        id="DIRECTORY-LISTING-ENABLED",
-                        title="Directory listing is enabled",
-                        severity="medium",
-                        confidence="high",
-                        category="web",
-                        target=base,
-                        cwe="CWE-548",
-                        owasp_category="A05:2021-Security_Misconfiguration",
-                        evidence="Directory listing page detected in HTTP response body.",
-                        recommendation="Disable directory listing in your web server configuration (Options -Indexes in Apache; autoindex off in nginx).",
+                # Directory listing detection (require structural title/heading match)
+                if re.search(
+                    r"(<title>\s*Index of|<h1>\s*Index of|<title>\s*Directory listing for|<h1>\s*Directory listing for|\[To Parent Directory\])",
+                    body, re.I,
+                ):
+                    findings.append(
+                        Finding(
+                            id="DIRECTORY-LISTING-ENABLED",
+                            title="Directory listing is enabled",
+                            severity="medium",
+                            confidence="high",
+                            category="web",
+                            target=base,
+                            cwe="CWE-548",
+                            owasp_category="A05:2021-Security_Misconfiguration",
+                            evidence="Directory listing page detected in HTTP response body.",
+                            recommendation="Disable directory listing in your web server configuration (Options -Indexes in Apache; autoindex off in nginx).",
+                        )
                     )
-                )
 
             # Probe 404/invalid route to check if CustomErrors is disabled on non-existent endpoints
             try:
@@ -890,9 +900,9 @@ async def deep_analyze_web(
                 res_404 = await client.get(probe_404_url, retries=1)
                 body_404 = res_404.text() if hasattr(res_404, "text") and callable(res_404.text) else ""
                 if (
-                    "Server Error in" in body_404
-                    or "Microsoft .NET Framework Version" in body_404
-                    or "ASP.NET Version" in body_404
+                    not _is_waf(body_404, getattr(res_404, "status", 200), getattr(res_404, "headers", None))
+                    and re.search(r"Server Error in '[^']*' Application", body_404, re.I)
+                    and ("Microsoft .NET Framework Version" in body_404 or "ASP.NET Version" in body_404 or "Stack Trace:" in body_404)
                 ) and not any(f.id == "ASP.NET-CUSTOM-ERRORS-DISABLED" for f in findings):
                     findings.append(
                         Finding(
@@ -918,23 +928,63 @@ async def deep_analyze_web(
             log.debug("Deep body analysis failed: %s", exc)
 
         # ── HTTP / HTTPS Cleartext Transport check ────────────────────────────
-        if base.startswith("http://"):
-            findings.append(
-                Finding(
-                    id="CLEARTEXT-HTTP-TRANSMISSION",
-                    title="Unencrypted HTTP Transmission in Use",
-                    severity="medium",
-                    confidence="high",
-                    category="transport",
-                    target=base,
-                    cwe="CWE-319",
-                    owasp_category="A02:2021-Cryptographic_Failures",
-                    evidence=f"Application is accessible over plain, unencrypted HTTP ({base}). All communication, credentials, and session cookies are transmitted in cleartext without TLS.",
-                    recommendation="Migrate to HTTPS with valid TLS certificates and configure HTTP-to-HTTPS 301 redirection with HSTS.",
-                )
-            )
+        def _response_upgrades_to_https(res: HTTPResult) -> bool:
+            loc = res.headers.get("location", "").lower()
+            if res.status in {301, 302, 307, 308} and loc.startswith("https://"):
+                return True
+            if loc.startswith("https://"):
+                return True
+            txt = res.text().lower() if hasattr(res, "text") else ""
+            if "https://" in txt and ('http-equiv="refresh"' in txt or "window.location" in txt):
+                return True
+            return any(str(hop).lower().startswith("https://") for hop in getattr(res, "redirect_chain", []))
 
-        if base.startswith("https://"):
+        if base.startswith("http://") and not target.is_local:
+            try:
+                from phantomscan.modules.waf_detector import is_waf_block_page
+                probe_http = await client.get(
+                    base,
+                    retries=1,
+                    allow_redirects=False,
+                    timeout=_aiohttp.ClientTimeout(total=8),
+                )
+                # Follow up to 3 intermediate HTTP redirects to check for multi-hop upgrade (e.g. http -> www -> https)
+                hops = 0
+                cur_res = probe_http
+                while cur_res.status in {301, 302, 307, 308} and hops < 3:
+                    loc = cur_res.headers.get("location", "")
+                    if not loc or loc.lower().startswith("https://"):
+                        break
+                    from urllib.parse import urljoin as _urljoin
+                    next_u = _urljoin(base + "/", loc)
+                    if next_u.lower().startswith("https://"):
+                        break
+                    cur_res = await client.get(next_u, retries=1, allow_redirects=False, timeout=_aiohttp.ClientTimeout(total=6))
+                    hops += 1
+                upgrades_to_https = _response_upgrades_to_https(probe_http) or _response_upgrades_to_https(cur_res)
+                # Confirm whether plain HTTP actually serves application content (<400) without redirecting to HTTPS
+                if not upgrades_to_https and cur_res.status < 400:
+                    probe_body = cur_res.text() if hasattr(cur_res, "text") else ""
+                    if not is_waf_block_page(probe_body, cur_res.status, cur_res.headers):
+                        findings.append(
+                            Finding(
+                                id="CLEARTEXT-HTTP-TRANSMISSION",
+                                title="Unencrypted HTTP Transmission in Use",
+                                severity="medium",
+                                confidence="high",
+                                category="transport",
+                                target=base,
+                                cwe="CWE-319",
+                                owasp_category="A02:2021-Cryptographic_Failures",
+                                evidence=f"Application is accessible over plain, unencrypted HTTP ({base}, HTTP {cur_res.status}) without redirecting to HTTPS.",
+                                recommendation="Migrate to HTTPS with valid TLS certificates and configure HTTP-to-HTTPS 301 redirection with HSTS.",
+                            )
+                        )
+            except Exception as exc:
+                log.debug("Cleartext HTTP verification skipped for %s: %s", base, exc)
+
+        if base.startswith("https://") and not parsed.port and not target.is_local:
+            from phantomscan.modules.waf_detector import is_waf_block_page
             http_url = base.replace("https://", "http://", 1)
             try:
                 redirect_result = await client.get(
@@ -943,19 +993,24 @@ async def deep_analyze_web(
                     allow_redirects=False,
                     timeout=_aiohttp.ClientTimeout(total=8),
                 )
-                is_redirect = redirect_result.status in {301, 302, 307, 308}
-                # Also accept non-redirect responses that include a Location
-                # header pointing to HTTPS (some servers do this).
-                location = redirect_result.headers.get("location", "")
-                redirects_to_https = location.lower().startswith("https://")
-                # Check for meta-refresh or JS redirect to HTTPS in the body
-                body_text = redirect_result.text() if hasattr(redirect_result, 'text') else ""
-                has_meta_redirect = (
-                    'https://' in body_text.lower()
-                    and ('http-equiv="refresh"' in body_text.lower()
-                         or 'window.location' in body_text.lower())
-                )
-                if not is_redirect and not redirects_to_https and not has_meta_redirect:
+                hops = 0
+                cur_res = redirect_result
+                while cur_res.status in {301, 302, 307, 308} and hops < 3:
+                    loc = cur_res.headers.get("location", "")
+                    if not loc or loc.lower().startswith("https://"):
+                        break
+                    from urllib.parse import urljoin as _urljoin
+                    next_u = _urljoin(http_url + "/", loc)
+                    if next_u.lower().startswith("https://"):
+                        break
+                    cur_res = await client.get(next_u, retries=1, allow_redirects=False, timeout=_aiohttp.ClientTimeout(total=6))
+                    hops += 1
+                if (
+                    not _response_upgrades_to_https(redirect_result)
+                    and not _response_upgrades_to_https(cur_res)
+                    and cur_res.status < 400
+                    and not is_waf_block_page(cur_res.text() if hasattr(cur_res, "text") else "", cur_res.status, cur_res.headers)
+                ):
                     findings.append(
                         Finding(
                             id="HTTP-NOT-REDIRECTED-TO-HTTPS",
@@ -967,7 +1022,7 @@ async def deep_analyze_web(
                             cwe="CWE-319",
                             owasp_category="A02:2021-Cryptographic_Failures",
                             evidence=(
-                                f"GET {http_url} returned HTTP {redirect_result.status} "
+                                f"GET {http_url} returned HTTP {cur_res.status} "
                                 f"instead of a redirect to HTTPS."
                             ),
                             recommendation="Add a server-side redirect (301) from HTTP to HTTPS for all requests.",
@@ -1063,17 +1118,26 @@ def analyze_security_headers(
     SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2}
 
     missing: list[tuple[str, str, str]] = []  # (label, impact, severity)
+    url_lower = (url or "").lower()
+    content_type = (ha.get_header("content-type") or "").lower()
+    body_prefix = (html_body or "")[:500].lower()
+    is_non_html_api = (
+        bool(content_type)
+        and not any(t in content_type for t in ("html", "xhtml", "svg"))
+        and any(t in content_type for t in ("json", "xml", "text/plain", "javascript", "octet-stream", "pdf", "csv"))
+        and "<html" not in body_prefix
+    )
 
-    # HSTS
-    if not ha.has_header("strict-transport-security"):
+    # HSTS (RFC 6797: only applicable to HTTPS origins, browsers ignore over HTTP)
+    if not url_lower.startswith("http://") and not ha.has_header("strict-transport-security"):
         missing.append((
             "HSTS",
             "Browsers may downgrade to HTTP connections.",
             HEADER_SEVERITY["strict-transport-security"],
         ))
 
-    # CSP — check both header AND meta tag
-    if not csp_result.present:
+    # CSP — check both header AND meta tag (document/HTML/SVG responses only)
+    if not is_non_html_api and not csp_result.present:
         missing.append((
             "Content-Security-Policy",
             "XSS is harder to mitigate without a CSP.",
@@ -1088,24 +1152,24 @@ def analyze_security_headers(
             HEADER_SEVERITY["x-content-type-options"],
         ))
 
-    # Frame protection — only flag if NEITHER XFO nor frame-ancestors present
-    if not frame_result.protected:
+    # Frame protection — only flag on HTML/document responses if NEITHER XFO nor frame-ancestors present
+    if not is_non_html_api and not frame_result.protected:
         missing.append((
             "X-Frame-Options / frame-ancestors",
             frame_result.note,
             "low",
         ))
 
-    # Referrer-Policy
-    if not ha.has_header("referrer-policy"):
+    # Referrer-Policy (document responses)
+    if not is_non_html_api and not ha.has_header("referrer-policy"):
         missing.append((
             "Referrer-Policy",
             "Full referrer URLs may be leaked to third-party sites.",
             HEADER_SEVERITY["referrer-policy"],
         ))
 
-    # Permissions-Policy
-    if not ha.has_header("permissions-policy"):
+    # Permissions-Policy (document responses)
+    if not is_non_html_api and not ha.has_header("permissions-policy"):
         missing.append((
             "Permissions-Policy",
             "Browser features (camera, microphone) are unrestricted.",
@@ -1212,17 +1276,21 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
     body = ""
     tech: list[dict[str, Any]] = []
 
-    # Cap script paths inspection to first 20 scripts
+    # Collect script/URL paths and port-scan banners across all reconnaissance & browser engines
     scripts: list[str] = []
+    discovered_urls: list[str] = []
+    port_banners: list[str] = []
     for item in observations:
         name = getattr(item, "name", None) or (item.get("name") if isinstance(item, dict) else "")
         val = getattr(item, "value", None) if hasattr(item, "value") else (item.get("value") if isinstance(item, dict) else None)
-        if name in ("scripts", "script_urls", "js_files") and isinstance(val, list):
-            scripts.extend(str(s) for s in val[:20])
-
-    for item in observations:
-        name = getattr(item, "name", None) or (item.get("name") if isinstance(item, dict) else "")
-        val = getattr(item, "value", None) if hasattr(item, "value") else (item.get("value") if isinstance(item, dict) else None)
+        if name in ("scripts", "script_urls", "js_files", "browser_js_bundles") and isinstance(val, list):
+            scripts.extend(str(s) for s in val[:50])
+        if name in ("discovered_urls", "browser_discovered_urls") and isinstance(val, list):
+            discovered_urls.extend(str(u) for u in val[:50])
+        if name == "port_scan_results" and isinstance(val, list):
+            for p in val:
+                if isinstance(p, dict) and p.get("banner"):
+                    port_banners.append(str(p["banner"]))
         if name == "headers" and isinstance(val, dict):
             headers.update(val)
         if name == "body_sample" and isinstance(val, str):
@@ -1245,7 +1313,12 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
     # Server header
     server = str(headers.get("server", ""))
     if server:
-        name = "Google Web Server" if server.lower() == "gws" else server.split("/")[0].strip()
+        if server.lower().strip() == "cloudflare":
+            name = "Cloudflare CDN/WAF"
+        elif server.lower().strip() == "gws":
+            name = "Google Web Server"
+        else:
+            name = server.split("/")[0].strip()
         version = ""
         m = re.search(r"^[^/\s]+/(\d[\d.]+)", server)
         if m:
@@ -1315,9 +1388,17 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
     if "nid=" in cookies_raw:
         tech.append({"name": "Google cookie stack", "source": "cookie-name", "confidence": 70})
 
-    # CDN / WAF detection from response headers
-    if headers.get("cf-ray"):
-        tech.append({"name": "Cloudflare CDN/WAF", "source": "cf-ray-header", "confidence": 95})
+    # CDN / WAF detection from response headers and port banners
+    banner_blob = " ".join(port_banners).lower()
+    if (headers.get("cf-ray") or "cloudflare" in banner_blob) and not any(
+        t.get("name", "").lower() == "cloudflare cdn/waf" for t in tech
+    ):
+        tech.append({
+            "name": "Cloudflare CDN/WAF",
+            "category": "WAF / CDN",
+            "source": "cf-ray-header" if headers.get("cf-ray") else "port-banner",
+            "confidence": 95,
+        })
     if headers.get("x-amz-cf-id") or headers.get("x-amzn-requestid"):
         tech.append({"name": "AWS CloudFront", "source": "aws-header", "confidence": 90})
     if headers.get("x-cache", "").startswith("HIT") and headers.get("x-served-by"):
@@ -1326,6 +1407,32 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
         tech.append({"name": "Varnish Cache", "source": "x-varnish-header", "confidence": 90})
     if "akamai" in str(headers.get("x-check-cacheable", "")).lower():
         tech.append({"name": "Akamai CDN", "source": "akamai-header", "confidence": 80})
+    for banner_kw, banner_name in (("nginx", "nginx"), ("apache", "Apache"), ("litespeed", "LiteSpeed"), ("microsoft-iis", "Microsoft IIS")):
+        if banner_kw in banner_blob and not any(t.get("name", "").lower() == banner_name.lower() for t in tech):
+            tech.append({"name": banner_name, "source": "port-banner", "confidence": 80})
+
+    # Script bundle & discovered-URL signatures (crucial when headless browser runs or initial fetch times out)
+    scripts_blob = "\n".join(scripts + discovered_urls).lower()
+    script_signatures: list[tuple[str, str, str, int]] = [
+        ("/_next/", "Next.js", "Web Framework", 95),
+        ("next.js", "Next.js", "Web Framework", 85),
+        ("/_nuxt/", "Nuxt.js", "Web Framework", 95),
+        ("wp-content", "WordPress", "CMS", 90),
+        ("wp-includes", "WordPress", "CMS", 90),
+        ("googletagmanager.com", "Google Tag Manager", "Analytics", 95),
+        ("gtag/js", "Google Analytics", "Analytics", 90),
+        ("google-analytics.com", "Google Analytics", "Analytics", 90),
+        ("clarity.ms", "Microsoft Clarity", "Analytics", 90),
+        ("cloudflareinsights.com", "Cloudflare Web Analytics", "Analytics", 90),
+        ("cdn-cgi/", "Cloudflare CDN/WAF", "WAF / CDN", 90),
+        ("jquery", "jQuery", "JavaScript Library", 85),
+        ("bootstrap", "Bootstrap", "UI Framework", 80),
+    ]
+    for marker, sig_name, sig_cat, sig_conf in script_signatures:
+        if marker in scripts_blob and not any(t.get("name", "").lower() == sig_name.lower() for t in tech):
+            tech.append({"name": sig_name, "category": sig_cat, "source": "script-bundle", "confidence": sig_conf})
+    if any(t.get("name") == "Next.js" for t in tech) and not any(t.get("name") == "React" for t in tech):
+        tech.append({"name": "React", "category": "JavaScript Framework", "source": "nextjs-runtime", "confidence": 90})
 
     # HTML body signatures
     html_signatures = {

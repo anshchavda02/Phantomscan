@@ -64,6 +64,7 @@ class GraphQLTester:
 
     async def _discover_graphql(self, target: str) -> list[str]:
         import asyncio
+        from phantomscan.modules.waf_detector import is_waf_block_page
 
         async def check_path(path: str) -> str | None:
             url = f"{target}{path}"
@@ -73,10 +74,21 @@ class GraphQLTester:
                     json={"query": "{ __typename }"},
                     retries=1,
                 )
+                if response.status != 200:
+                    return None
                 body = response.text()
-                if response.status == 200 and (
-                    "__typename" in body or "data" in body or "errors" in body
-                ):
+                if is_waf_block_page(body, response.status, getattr(response, "headers", None)):
+                    return None
+                try:
+                    data = json.loads(body)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return None
+                if not isinstance(data, dict):
+                    return None
+                has_typename = isinstance(data.get("data"), dict) and isinstance(data["data"].get("__typename"), str)
+                errs = data.get("errors")
+                has_gql_errors = isinstance(errs, list) and bool(errs) and isinstance(errs[0], dict) and "message" in errs[0]
+                if has_typename or has_gql_errors:
                     return url
             except Exception:
                 pass
@@ -86,6 +98,7 @@ class GraphQLTester:
         return [r for r in results if isinstance(r, str) and r]
 
     async def _test_introspection(self, endpoint: str) -> dict[str, Any] | None:
+        from phantomscan.modules.waf_detector import is_waf_block_page
         try:
             response = await self.http.post(
                 endpoint,
@@ -93,19 +106,21 @@ class GraphQLTester:
                 retries=1,
             )
             body = response.text()
-            if response.status == 200 and "__schema" in body:
+            if response.status == 200 and "__schema" in body and not is_waf_block_page(body, response.status, getattr(response, "headers", None)):
                 try:
                     data = json.loads(body)
-                    types = (
-                        data.get("data", {})
-                        .get("__schema", {})
-                        .get("types", [])
-                    )
+                    if not isinstance(data, dict):
+                        return None
+                    schema = (data.get("data") or {}).get("__schema")
+                    if not isinstance(schema, dict):
+                        return None
+                    types = schema.get("types", [])
+                    if not isinstance(types, list) or len(types) == 0:
+                        return None
                     type_count = len(types)
-                    type_names = [t.get("name", "") for t in types[:20]]
-                except (json.JSONDecodeError, AttributeError):
-                    type_count = 0
-                    type_names = []
+                    type_names = [t.get("name", "") for t in types[:20] if isinstance(t, dict)]
+                except (json.JSONDecodeError, AttributeError, TypeError):
+                    return None
 
                 return {
                     "id": "GRAPHQL-INTROSPECTION",
@@ -133,8 +148,13 @@ class GraphQLTester:
         return None
 
     async def _test_depth_limit(self, endpoint: str) -> dict[str, Any] | None:
+        from phantomscan.modules.waf_detector import is_waf_block_page
         deep_query = self._build_deep_query(depth=15)
         try:
+            t_base = time.perf_counter()
+            await self.http.post(endpoint, json={"query": "{ __typename }"}, retries=1)
+            base_elapsed = time.perf_counter() - t_base
+
             t0 = time.perf_counter()
             response = await self.http.post(
                 endpoint,
@@ -142,8 +162,19 @@ class GraphQLTester:
                 retries=1,
             )
             elapsed = time.perf_counter() - t0
+            body = response.text()
 
-            if response.status == 200 and elapsed > 3:
+            if (
+                response.status == 200
+                and elapsed > max(3.0, base_elapsed * 2.5)
+                and not is_waf_block_page(body, response.status, getattr(response, "headers", None))
+            ):
+                try:
+                    data = json.loads(body)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return None
+                if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
+                    return None
                 return {
                     "id": "GRAPHQL-NO-DEPTH-LIMIT",
                     "title": "GraphQL No Query Depth Limit (DoS Risk)",
@@ -155,7 +186,7 @@ class GraphQLTester:
                     "verification_method": "active_confirmation",
                     "evidence": (
                         f"Deeply nested query (depth=15) accepted.\n"
-                        f"Response time: {elapsed:.2f}s.\n"
+                        f"Response time: {elapsed:.2f}s (baseline: {base_elapsed:.2f}s).\n"
                         f"Attackers can craft resource-exhaustion queries."
                     ),
                     "recommendation": (
@@ -177,6 +208,12 @@ class GraphQLTester:
                 try:
                     data = json.loads(body)
                     if isinstance(data, list) and len(data) >= 50:
+                        executed_count = sum(
+                            1 for item in data
+                            if isinstance(item, dict) and isinstance(item.get("data"), dict) and not item.get("errors")
+                        )
+                        if executed_count < 25:
+                            return None
                         return {
                             "id": "GRAPHQL-BATCHING",
                             "title": "GraphQL Batching Enabled",
@@ -209,8 +246,17 @@ class GraphQLTester:
             response = await self.http.post(
                 endpoint, json={"query": query}, retries=1,
             )
-            body = response.text().lower()
-            if "did you mean" in body or "suggestion" in body:
+            body = response.text()
+            try:
+                data = json.loads(body)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
+            if not isinstance(data, dict) or not isinstance(data.get("errors"), list):
+                return None
+            err_msgs = " ".join(
+                str(e.get("message", "")) for e in data["errors"] if isinstance(e, dict)
+            ).lower()
+            if "did you mean" in err_msgs:
                 return {
                     "id": "GRAPHQL-FIELD-SUGGESTIONS",
                     "title": "GraphQL Field Suggestion Disclosure",

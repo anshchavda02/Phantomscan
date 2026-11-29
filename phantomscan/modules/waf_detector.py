@@ -17,41 +17,45 @@ logger = logging.getLogger(__name__)
 
 # Signatures that strongly indicate the response is a WAF/CDN block page
 # rather than an application-generated error.
-BLOCK_PAGE_SIGNATURES: list[str] = [
-    "Request blocked",
-    "Access Denied",
-    "Attention Required! | Cloudflare",
-    "The requested URL was rejected",
-    "ModSecurity Action",
-    "Incapsula incident ID",
-    "Sucuri WebSite Firewall",
+# Unambiguous block/challenge signatures valid regardless of HTTP status code
+_ALWAYS_WAF_SIGNATURES: list[str] = [
+    "attention required! | cloudflare",
+    "just a moment...",
+    "modsecurity action",
+    "incapsula incident id",
+    "sucuri website firewall",
     "has been blocked in accordance",
-    "Your request has been blocked",
-    "AWS WAF",
-    "awswaf",
+    "your request has been blocked",
     "token.awswaf.com",
     "awswafcookiedomainlist",
     "awswafintegration",
     "verify that you're not a robot",
     "we need to verify that you're not a robot",
     "blocked by security policy",
-    "Web Application Firewall",
-    "This request was blocked by the security rules",
-    "The resource you are looking for has been removed",
-    "Sorry, you have been blocked",
-    "Please verify you are a human",
-    "DDoS protection by",
-    "Forbidden - Fortinet",
-    "URL Filtered",
-    "SonicWall",
-    "Barracuda WAF",
-    "F5 BIG-IP",
-    "Imperva",
-    "Akamai Ghost",
+    "this request was blocked by the security rules",
+    "sorry, you have been blocked",
+    "please verify you are a human",
+    "ddos protection by",
+    "forbidden - fortinet",
+    "barracuda waf",
 ]
 
-# Pre-lowercase for fast matching
-_LOWER_SIGNATURES: list[str] = [s.lower() for s in BLOCK_PAGE_SIGNATURES]
+# Status-gated signatures (only checked when HTTP status != 200 so normal 200 docs/blogs never trigger)
+_ERROR_STATUS_WAF_SIGNATURES: list[str] = [
+    "request blocked",
+    "access denied",
+    "the requested url was rejected",
+    "aws waf",
+    "web application firewall",
+    "url filtered",
+    "sonicwall",
+    "f5 big-ip",
+    "imperva",
+    "akamai ghost",
+]
+
+BLOCK_PAGE_SIGNATURES: list[str] = _ALWAYS_WAF_SIGNATURES + _ERROR_STATUS_WAF_SIGNATURES
+_LOWER_SIGNATURES: list[str] = list(BLOCK_PAGE_SIGNATURES)
 
 
 def is_waf_block_page(
@@ -70,15 +74,22 @@ def is_waf_block_page(
             return True
         if lowered_headers.get("cf-mitigated") == "challenge":
             return True
+        if "x-sucuri-id" in lowered_headers or "x-sucuri-block" in lowered_headers:
+            return True
 
     lower_body = body.lower()
-    for sig in _LOWER_SIGNATURES:
+    for sig in _ALWAYS_WAF_SIGNATURES:
         if sig in lower_body:
             return True
 
-    # 202 Accepted (AWS WAF challenge) or 403/405/406/429 with generic indicators
-    if status_code in (202, 403, 405, 406, 429) and len(body) < 10000:
-        if any(kw in lower_body for kw in ("blocked", "denied", "forbidden", "rejected", "challenge", "robot", "captcha")):
+    if status_code != 200 and len(body) < 100000:
+        for sig in _ERROR_STATUS_WAF_SIGNATURES:
+            if sig in lower_body:
+                return True
+
+    # 403/405/406/429 with explicit WAF block/challenge indicators (exclude generic origin 403 "forbidden"/"denied")
+    if status_code in (403, 405, 406, 429) and len(body) < 10000:
+        if any(kw in lower_body for kw in ("blocked", "rejected", "challenge", "robot", "captcha", "firewall", "ray id", "incident id")):
             return True
 
     return False
@@ -89,13 +100,17 @@ def classify_waf_response(
     status_code: int = 200,
     headers: dict[str, str] | None = None,
 ) -> Optional[str]:
-    """Return the WAF product name if detected, else ``None``."""
-    if headers:
-        lowered_headers = {str(k).lower(): str(v).lower() for k, v in headers.items()}
-        if "x-amzn-waf-action" in lowered_headers:
-            return "AWS WAF"
-        if lowered_headers.get("cf-mitigated") == "challenge":
-            return "Cloudflare"
+    """Return the WAF product name if detected on a WAF response, else ``None``."""
+    lowered_headers = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+    if "x-amzn-waf-action" in lowered_headers:
+        return "AWS WAF"
+    if lowered_headers.get("cf-mitigated") == "challenge":
+        return "Cloudflare"
+    if "x-sucuri-id" in lowered_headers or "x-sucuri-block" in lowered_headers:
+        return "Sucuri"
+
+    if not is_waf_block_page(body, status_code, headers):
+        return None
 
     lower = body.lower()
     mapping = {

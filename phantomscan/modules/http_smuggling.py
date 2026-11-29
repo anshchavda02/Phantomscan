@@ -18,11 +18,11 @@ logger = logging.getLogger(__name__)
 
 
 def _is_valid_smuggling_anomaly(res: Any) -> bool:
-    """Return True if response is a valid smuggling candidate (not an error, rate limit, or WAF block)."""
+    """Return True if response is a valid smuggling candidate (not an error, redirect, timeout, rate limit, or WAF block)."""
     if not res or getattr(res, "status", 0) <= 0:
         return False
     status = res.status
-    if status in (400, 401, 403, 405, 429):
+    if status in (301, 302, 303, 307, 308, 400, 401, 403, 405, 408, 411, 429, 501, 502, 503, 504):
         return False
     body = res.text() if hasattr(res, "text") and callable(res.text) else str(getattr(res, "body", ""))
     headers = getattr(res, "headers", None)
@@ -189,7 +189,6 @@ class HTTPSmugglingDetector:
     ) -> dict[str, Any] | None:
         """Test TE.TE obfuscation variants."""
         obfuscated_te_headers = [
-            "Transfer-Encoding: chunked",
             "Transfer-Encoding : chunked",
             "Transfer-Encoding: xchunked",
             "Transfer-Encoding: chunked\r\nTransfer-encoding: x",

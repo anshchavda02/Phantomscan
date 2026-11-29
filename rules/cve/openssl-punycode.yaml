@@ -23,4 +23,9 @@ requests:
       - type: regex
         part: header
         regex:
-          - "(?i)server:.*openssl/3\\.0\\.[0-6]\\b"
+          - "(?im)^server:.*openssl/3\\.0\\.[0-6]\\b"
+      - type: regex
+        negative: true
+        part: header
+        regex:
+          - "(?im)^server:.*\\((?:ubuntu|debian|red hat|almalinux|rocky)"

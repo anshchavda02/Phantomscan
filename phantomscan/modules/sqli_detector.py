@@ -24,7 +24,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
 from phantomscan.http_client import RobustHTTPClient
-from phantomscan.modules.db_error_signatures import find_signature
+from phantomscan.modules.db_error_signatures import find_all_signatures, find_signature
 from phantomscan.modules.waf_detector import is_waf_block_page, classify_waf_response
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,9 @@ ERROR_BASED_PAYLOADS: list[str] = [
 TIME_BASED_PAYLOADS: list[str] = [
     "' AND SLEEP(5)-- -",
     "' AND (SELECT * FROM (SELECT(SLEEP(5)))a)-- -",
+    "1 AND SLEEP(5)-- -",
+    "' OR pg_sleep(5)-- -",
+    "1; SELECT pg_sleep(5)-- ",
     "1; WAITFOR DELAY '0:0:5'-- ",
     "') AND SLEEP(5)-- -",
 ]
@@ -82,16 +85,9 @@ class ResponseFingerprint:
         self.headers = headers
         self.error_signatures: set[str] = set()
 
-        # Extract any DB error signatures present
-        cur_body = body
-        match = find_signature(cur_body)
-        while match:
-            self.error_signatures.add(match.signature)
-            idx = cur_body.find(match.matched_text)
-            if idx == -1:
-                break
-            cur_body = cur_body[idx + len(match.matched_text):]
-            match = find_signature(cur_body) if cur_body else None
+        # Extract all DB error signatures present
+        for m in find_all_signatures(body):
+            self.error_signatures.add(m.signature)
 
 
 # ── SQLi Detector ─────────────────────────────────────────────────────────────
@@ -203,9 +199,23 @@ class SQLiDetector:
                 continue
 
             r_status = resp["status"]
+            if r_status >= 400:
+                continue
             r_headers = resp.get("headers") or {}
             r_location = r_headers.get("location", "")
             r_cookies = r_headers.get("set-cookie", "")
+
+            def _cookie_names(cookie_hdr: str) -> set[str]:
+                names: set[str] = set()
+                for part in cookie_hdr.split(","):
+                    nv = part.strip().split(";")[0].strip()
+                    if "=" in nv:
+                        names.add(nv.split("=", 1)[0].strip().lower())
+                return names
+
+            b_cookie_names = _cookie_names(b_cookies)
+            r_cookie_names = _cookie_names(r_cookies)
+            new_cookie_names = r_cookie_names - b_cookie_names
 
             # Check for Auth Bypass indicators:
             # 1. 302/301/303 redirect away from login page
@@ -214,13 +224,13 @@ class SQLiDetector:
                 and b_status == 200
                 and r_location != b_location
             )
-            # 2. Session / Auth cookie issued that was absent in baseline
+            # 2. Brand-new session / auth cookie name issued that was absent in baseline
             cookie_bypass = (
-                bool(r_cookies)
-                and r_cookies != b_cookies
+                bool(new_cookie_names)
                 and any(
-                    kw in r_cookies.lower()
-                    for kw in ("login", "auth", "session", "user", "token", "ticket")
+                    kw in cname
+                    for cname in new_cookie_names
+                    for kw in ("login", "auth", "session", "user", "token", "ticket", "jwt")
                 )
             )
 
@@ -409,6 +419,8 @@ class SQLiDetector:
         baseline_stdev = (
             statistics.stdev(baseline_times) if len(baseline_times) > 1 else 0.5
         )
+        expected_min = baseline_avg + 4.5 + (baseline_stdev * 2)
+        request_timeout = min(25.0, max(10.0, expected_min + 3.0))
 
         # Test time-based payloads — require 2 independent reproductions
         for payload in TIME_BASED_PAYLOADS:
@@ -418,7 +430,7 @@ class SQLiDetector:
             for attempt in range(2):
                 t0 = time.perf_counter()
                 resp = await self._send_request(
-                    target, param, payload, timeout_seconds=6
+                    target, param, payload, timeout_seconds=request_timeout
                 )
                 elapsed = time.perf_counter() - t0
 
@@ -429,19 +441,31 @@ class SQLiDetector:
                     )
                     break
 
-                expected_min = baseline_avg + 4.5 + (baseline_stdev * 2)
+                if (
+                    resp["status"] in (403, 429, 502, 503, 504)
+                    or is_waf_block_page(resp["body"], resp["status"], resp.get("headers"))
+                ):
+                    attempt_details.append(
+                        f"Attempt {attempt + 1}: {elapsed:.2f}s "
+                        f"— WAF/rate-limit/gateway status {resp['status']}, ignored"
+                    )
+                    break
 
-                if elapsed >= expected_min:
+                delta = elapsed - baseline_avg
+                stdev_eff = max(baseline_stdev, 0.25)
+                z_score = delta / stdev_eff
+
+                if elapsed >= expected_min and delta >= 4.0 and z_score >= 3.0:
                     confirmations += 1
                     attempt_details.append(
                         f"Attempt {attempt + 1}: {elapsed:.2f}s "
-                        f"(threshold: {expected_min:.2f}s) — DELAYED"
+                        f"(threshold: {expected_min:.2f}s, z={z_score:.1f}) — DELAYED"
                     )
                     await asyncio.sleep(0.5)  # let target recover
                 else:
                     attempt_details.append(
                         f"Attempt {attempt + 1}: {elapsed:.2f}s "
-                        f"(threshold: {expected_min:.2f}s) — normal"
+                        f"(threshold: {expected_min:.2f}s, z={z_score:.1f}) — normal"
                     )
                     break
 
@@ -581,18 +605,30 @@ class SQLiDetector:
             ):
                 continue
 
+            # Reject gateway/WAF/rate-limit error statuses on FALSE payload
+            if false_resp["status"] in (403, 429, 502, 503, 504):
+                continue
+
             repro_status_diff = repro_true["status"] != repro_false["status"]
             repro_len_diff = abs(len(repro_true["body"]) - len(repro_false["body"]))
             repro_rel_diff = repro_len_diff / max(len(repro_true["body"]), len(repro_false["body"]), 1)
 
             repro_confirmed = False
             if status_diff and repro_status_diff:
-                repro_confirmed = True
+                repro_confirmed = (
+                    (repro_true["status"], repro_false["status"])
+                    == (true_resp["status"], false_resp["status"])
+                )
             elif not status_diff:
-                if base_len < 500:
-                    repro_confirmed = repro_len_diff >= 15 and repro_rel_diff >= 0.15
-                else:
-                    repro_confirmed = repro_len_diff >= max(150, baseline_variance * 2) and repro_rel_diff >= 0.08
+                same_direction = (
+                    (len(true_resp["body"]) > len(false_resp["body"]))
+                    == (len(repro_true["body"]) > len(repro_false["body"]))
+                )
+                if same_direction:
+                    if base_len < 500:
+                        repro_confirmed = repro_len_diff >= 15 and repro_rel_diff >= 0.15
+                    else:
+                        repro_confirmed = repro_len_diff >= max(150, baseline_variance * 2) and repro_rel_diff >= 0.08
 
             if not repro_confirmed:
                 logger.debug(

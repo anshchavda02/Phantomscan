@@ -57,9 +57,9 @@ _FILE_PARAM_KEYWORDS = frozenset({
 })
 
 # OS-specific indicators that confirm successful file read
-LINUX_INDICATORS = ["root:x:0:0", "/bin/bash", "/bin/sh", "daemon:", "nobody:"]
+LINUX_INDICATORS = ["root:x:0:0:", "root:*:0:0:", "root:x:0:0"]
 WINDOWS_INDICATORS = ["[fonts]", "[extensions]", "for 16-bit app support"]
-CONFIG_INDICATORS = ["<configuration>", "<system.web>", "<connectionstrings>", "<?xml"]
+CONFIG_INDICATORS = ["<configuration>", "<system.web>", "<connectionstrings>"]
 
 from phantomscan.injection_target import InjectionTarget, extract_injection_targets
 
@@ -148,13 +148,13 @@ class PathTraversalScanner:
                     timeout=_aiohttp.ClientTimeout(total=4),
                 )
             baseline_body = baseline_resp.text()
+            if baseline_resp.status >= 500:
+                return None
             baseline_has_linux = any(ind in baseline_body for ind in LINUX_INDICATORS)
             baseline_has_windows = any(ind in baseline_body for ind in WINDOWS_INDICATORS)
             baseline_has_config = any(ind in baseline_body.lower() for ind in CONFIG_INDICATORS)
         except Exception:
-            baseline_has_linux = False
-            baseline_has_windows = False
-            baseline_has_config = False
+            return None
 
         for payload in TRAVERSAL_PAYLOADS:
             try:

@@ -111,41 +111,49 @@ fn main() {
     let grade = details.grade.clone();
 
     // ── Expiry findings ───────────────────────────────────────────────────────
-    if details.is_expired {
-        findings.push(Finding {
-            id: "TLS-CERT-EXPIRED".to_string(),
-            title: "TLS certificate is expired".to_string(),
-            severity: "critical".to_string(),
-            confidence: "high".to_string(),
-            category: "ssl".to_string(),
-            target: request.target.clone(),
-            evidence: format!(
-                "Certificate expired {} days ago. Not-After: {}",
-                details.days_remaining.abs(),
-                details.cert_not_after
-            ),
-            recommendation: "Renew and deploy a valid TLS certificate immediately.".to_string(),
-            references: vec!["https://letsencrypt.org/".to_string()],
-        });
-    } else if details.days_remaining > 0 && details.days_remaining < 30 {
-        findings.push(Finding {
-            id: "TLS-CERT-EXPIRING-SOON".to_string(),
-            title: "TLS certificate expires within 30 days".to_string(),
-            severity: "high".to_string(),
-            confidence: "high".to_string(),
-            category: "ssl".to_string(),
-            target: request.target.clone(),
-            evidence: format!(
-                "Certificate expires in {} days. Not-After: {}",
-                details.days_remaining, details.cert_not_after
-            ),
-            recommendation: "Renew the TLS certificate before it expires.".to_string(),
-            references: vec![],
-        });
+    // Guard: only emit certificate expiry/expiring-soon findings when we
+    // actually connected to a TLS service and parsed a real certificate.
+    // Without this guard, TlsDetails::default() has days_remaining == 0 which
+    // falsely triggers TLS-CERT-EXPIRING-SOON on every unreachable or
+    // HTTP-only target.
+    if tls_port_reachable && !details.cert_not_after.is_empty() {
+        if details.is_expired {
+            findings.push(Finding {
+                id: "TLS-CERT-EXPIRED".to_string(),
+                title: "TLS certificate is expired".to_string(),
+                severity: "critical".to_string(),
+                confidence: "high".to_string(),
+                category: "ssl".to_string(),
+                target: request.target.clone(),
+                evidence: format!(
+                    "Certificate expired {} days ago. Not-After: {}",
+                    details.days_remaining.abs(),
+                    details.cert_not_after
+                ),
+                recommendation: "Renew and deploy a valid TLS certificate immediately.".to_string(),
+                references: vec!["https://letsencrypt.org/".to_string()],
+            });
+        } else if details.days_remaining >= 0 && details.days_remaining < 30 {
+            findings.push(Finding {
+                id: "TLS-CERT-EXPIRING-SOON".to_string(),
+                title: "TLS certificate expires within 30 days".to_string(),
+                severity: "high".to_string(),
+                confidence: "high".to_string(),
+                category: "ssl".to_string(),
+                target: request.target.clone(),
+                evidence: format!(
+                    "Certificate expires in {} days. Not-After: {}",
+                    details.days_remaining, details.cert_not_after
+                ),
+                recommendation: "Renew the TLS certificate before it expires.".to_string(),
+                references: vec![],
+            });
+        }
     }
 
     // ── Self-signed finding ───────────────────────────────────────────────────
-    if details.is_self_signed {
+    // Guard: only emit when we actually parsed a certificate subject
+    if details.is_self_signed && !details.cert_subject.is_empty() {
         findings.push(Finding {
             id: "TLS-CERT-SELF-SIGNED".to_string(),
             title: "TLS certificate is self-signed".to_string(),
@@ -212,22 +220,39 @@ fn main() {
 // and reports the negotiated version.
 
 fn parse_target_and_port(raw: &str, explicit_port: Option<u16>) -> (String, u16) {
-    if let Some(p) = explicit_port {
-        if p > 0 {
-            let stripped = raw.trim_start_matches("https://").trim_start_matches("http://");
-            let clean = stripped.split(':').next().unwrap_or(stripped);
-            return (clean.to_string(), p);
+    let without_scheme = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+
+    // Handle bracketed IPv6 e.g. [::1]:8443 or [2001:db8::1]
+    if authority.starts_with('[') {
+        if let Some(end_bracket) = authority.find(']') {
+            let ipv6_host = &authority[1..end_bracket];
+            let rest = &authority[end_bracket + 1..];
+            if let Some(p) = explicit_port.filter(|&p| p > 0) {
+                return (ipv6_host.to_string(), p);
+            }
+            if let Some(port_str) = rest.strip_prefix(':') {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    return (ipv6_host.to_string(), p);
+                }
+            }
+            return (ipv6_host.to_string(), 443);
         }
     }
-    let stripped = raw.trim_start_matches("https://").trim_start_matches("http://");
-    if let Some(idx) = stripped.rfind(':') {
-        let host_part = &stripped[..idx];
-        let port_part = &stripped[idx + 1..];
-        if let Ok(p) = port_part.parse::<u16>() {
-            return (host_part.to_string(), p);
+
+    // Host or host:port
+    if let Some(idx) = authority.rfind(':') {
+        let host_part = &authority[..idx];
+        let port_part = &authority[idx + 1..];
+        if let Ok(parsed_port) = port_part.parse::<u16>() {
+            let chosen = explicit_port.filter(|&p| p > 0).unwrap_or(parsed_port);
+            return (host_part.to_string(), chosen);
         }
     }
-    (stripped.to_string(), 443)
+    (authority.to_string(), explicit_port.filter(|&p| p > 0).unwrap_or(443))
 }
 
 fn inspect_tls(
@@ -240,7 +265,7 @@ fn inspect_tls(
         port,
         ..Default::default()
     };
-    let findings: Vec<Finding> = vec![];
+    let mut findings: Vec<Finding> = vec![];
     let mut warnings: Vec<String> = vec![];
 
     // Build rustls client config with system/public root certificates
@@ -365,7 +390,26 @@ fn inspect_tls(
     }
 
     // ── Grade calculation (uses already-populated details fields) ──────────────
-    details.grade = calculate_grade(proto, details.is_expired, details.is_self_signed);
+    let mut grade = calculate_grade(proto, details.is_expired, details.is_self_signed);
+    let cipher_upper = details.cipher.to_uppercase();
+    let is_weak_cipher = ["RC4", "3DES", "DES", "EXPORT", "NULL", "MD5"]
+        .iter()
+        .any(|pat| cipher_upper.contains(pat));
+    if is_weak_cipher && grade != "F" {
+        grade = "C".to_string();
+        findings.push(Finding {
+            id: "TLS-WEAK-CIPHER-NEGOTIATED".to_string(),
+            title: format!("Weak TLS Cipher Suite Negotiated: {}", details.cipher),
+            severity: "medium".to_string(),
+            confidence: "high".to_string(),
+            category: "ssl".to_string(),
+            target: host.to_string(),
+            evidence: format!("Negotiated weak TLS cipher suite: {}", details.cipher),
+            recommendation: "Configure server TLS to disable weak ciphers (RC4, 3DES, DES, NULL, EXPORT) and prefer AEAD suites (AES-GCM, ChaCha20-Poly1305).".to_string(),
+            references: vec![],
+        });
+    }
+    details.grade = grade;
 
     (details, findings, warnings)
 }
@@ -409,16 +453,28 @@ fn timestamp() -> String {
 }
 
 fn format_ts(unix: i64) -> String {
-    // Simple ISO-8601-ish output without pulling in chrono
-    // Unix epoch → approximate date string for evidence display
+    // Exact proleptic Gregorian UTC timestamp formatting (ISO-8601) without external deps
     if unix <= 0 {
-        return "1970-01-01".to_string();
+        return "1970-01-01T00:00:00Z".to_string();
     }
-    let secs = unix as u64;
-    let days_since_epoch = secs / 86_400;
-    // Approximate year (not perfect but good enough for display)
-    let year = 1970 + days_since_epoch / 365;
-    format!("~{year} (unix: {unix})")
+    let total_secs = unix as u64;
+    let time_of_day = total_secs % 86_400;
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day % 3_600) / 60;
+    let second = time_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = (total_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

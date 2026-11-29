@@ -12,7 +12,7 @@ requests:
       - "{{BaseURL}}/actuator"
       - "{{BaseURL}}/actuator/env"
       - "{{BaseURL}}/actuator/beans"
-      - "{{BaseURL}}/actuator/health"
+      - "{{BaseURL}}/actuator/heapdump"
 
     matchers-condition: and
     matchers:
@@ -22,11 +22,10 @@ requests:
 
       - type: word
         words:
-          - "_links"
-          - "propertySources"
-          - "contexts"
-          - "beans"
-          - "UP"
+          - "\"_links\""
+          - "\"propertySources\""
+          - "\"contexts\""
+          - "\"beans\""
         condition: or
         part: body
 

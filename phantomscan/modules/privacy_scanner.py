@@ -50,9 +50,9 @@ def _strip_html(body: str) -> str:
 
 PII_PATTERNS: dict[str, re.Pattern[str]] = {
     "email": re.compile(
-        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
     ),
-    "us_ssn": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    "us_ssn": re.compile(r"\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b"),
     # Credit card: must start with a valid card-network prefix digit
     # Visa=4, MC=5(1-5)/2(221-720), Amex=3(4/7), Discover=6, JCB=35, Diners=3(0/6/8)
     "credit_card": re.compile(r"\b[3-6](?:\d[ -]*?){12,15}\b"),
@@ -68,15 +68,26 @@ PII_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\d{3}[-.\s]?\d{3}[-.\s]\d{4}"  # xxx xxx-xxxx or xxxxxxx-xxxx
         r")(?!\d)"
     ),
-    "ip_address": re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
-    "aws_key": re.compile(r"AKIA[0-9A-Z]{16}"),
-    "iban": re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{1,30}\b"),
+    "ip_address": re.compile(
+        r"\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}"
+        r"(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b"
+    ),
+    "aws_key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    "iban": re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"),
 }
 
 _FAKE_EMAIL_DOMAINS = {
     "example.com", "test.com", "domain.com", "localhost",
     "example.org", "example.net", "invalid.test",
+    "test.org", "test.net", "placeholder.com", "domain.tld",
+    "acme.com", "sentry.io", "wixpress.com", "users.noreply.github.com",
 }
+
+_TEST_CREDIT_CARDS: frozenset[str] = frozenset({
+    "0000000000000000",
+    "4000000000000000",
+    "5100000000000000",
+})
 
 # Image / asset file extensions that trigger email FPs when used with @ in
 # responsive image filenames (e.g., icon@2x.png, logo@3x.webp).
@@ -255,6 +266,25 @@ class PrivacyScanner:
     @staticmethod
     def _is_false_positive(match: str, pii_type: str) -> bool:
         """Filter out common false positives."""
+        if pii_type == "us_ssn":
+            digits = match.replace("-", "")
+            if len(digits) != 9 or not digits.isdigit():
+                return True
+            area, group, serial = digits[:3], digits[3:5], digits[5:]
+            # SSA invalid area numbers (000, 666, 900-999), group 00, serial 0000
+            if area in ("000", "666") or int(area) >= 900 or group == "00" or serial == "0000":
+                return True
+            # Famous placeholder / test SSNs and repeating digits
+            if digits in ("123456789", "078051120", "987654321") or len(set(digits)) <= 2:
+                return True
+            return False
+
+        if pii_type == "aws_key":
+            upper = match.upper()
+            if "EXAMPLE" in upper or "DUMMY" in upper or "TEST" in upper:
+                return True
+            return False
+
         if pii_type == "email":
             lower = match.lower()
             # Fake/test domains
@@ -266,12 +296,17 @@ class PrivacyScanner:
             # Matches ending with image/asset file extensions
             if any(lower.endswith(ext) for ext in _ASSET_EXTENSIONS):
                 return True
-            # System / no-reply addresses (not user PII)
+            # System / no-reply / public corporate contact addresses (not personal user PII)
             local_part = lower.split("@")[0] if "@" in lower else ""
-            if local_part in ("noreply", "no-reply", "donotreply", "do-not-reply",
-                              "mailer-daemon", "postmaster", "webmaster", "hostmaster",
-                              "abuse", "admin", "info", "support", "contact", "sales",
-                              "marketing", "security", "privacy", "legal", "compliance"):
+            if local_part in (
+                "noreply", "no-reply", "donotreply", "do-not-reply",
+                "mailer-daemon", "postmaster", "webmaster", "hostmaster",
+                "abuse", "admin", "info", "support", "contact", "sales",
+                "marketing", "security", "privacy", "legal", "compliance",
+                "hello", "hi", "team", "press", "media", "careers", "jobs",
+                "hr", "billing", "office", "help", "feedback", "partners",
+                "investors", "ir", "news", "editorial", "enquiries", "inquiries",
+            ):
                 return True
             return False
 
@@ -280,8 +315,10 @@ class PrivacyScanner:
             if len(parts) == 4:
                 try:
                     octets = [int(p) for p in parts]
-                    # Filter private/special IPs
-                    if octets[0] in (0, 10, 127, 255):
+                    # Filter private/special/CGNAT/multicast/reserved IPs
+                    if octets[0] in (0, 10, 127) or octets[0] >= 224:
+                        return True
+                    if octets[0] == 100 and 64 <= octets[1] <= 127:
                         return True
                     if octets[0] == 172 and 16 <= octets[1] <= 31:
                         return True
@@ -292,8 +329,10 @@ class PrivacyScanner:
                     # Filter version numbers (any octet > 255)
                     if any(o > 255 for o in octets):
                         return True
-                    # Filter common version-like patterns (low first octet, small later octets)
+                    # Filter common 4-part version patterns (e.g. 1.2.3.4, 14.2.0.35, 18.19.0.1)
                     if octets[0] <= 9 and all(o <= 30 for o in octets[1:]):
+                        return True
+                    if octets[2] == 0 and octets[3] <= 50:
                         return True
                     # Filter well-known public DNS and infrastructure IPs
                     joined = ".".join(str(o) for o in octets)
@@ -305,7 +344,9 @@ class PrivacyScanner:
 
         if pii_type == "credit_card":
             digits = re.sub(r"[- ]", "", match)
-            if not digits.isdigit() or len(digits) < 13:
+            if not digits.isdigit() or len(digits) < 13 or len(digits) > 16:
+                return True
+            if digits in _TEST_CREDIT_CARDS:
                 return True
             # BIN / IIN prefix validation: first digit + second digit must
             # correspond to a real card network.
@@ -315,9 +356,8 @@ class PrivacyScanner:
             valid_seconds = _VALID_CARD_PREFIXES[first]
             if valid_seconds and len(digits) > 1 and digits[1] not in valid_seconds:
                 return True
-            # Reject sequences that look like UNIX timestamps (13-digit numbers
-            # starting with 16/17/18/19/20 — these are epoch-milliseconds)
-            if len(digits) == 13 and digits[:2] in ("16", "17", "18", "19", "20"):
+            # Reject sequences that look like UNIX timestamps (13-16 digit epoch millis/micros)
+            if len(digits) >= 13 and digits[:2] in ("16", "17", "18", "19", "20"):
                 return True
             # Luhn check
             return not _luhn_check(digits)
@@ -330,9 +370,15 @@ class PrivacyScanner:
             digits = re.sub(r"\D", "", stripped)
             if digits.startswith("1") and len(digits) == 11:
                 area_code = digits[1:4]
+                exchange = digits[4:7]
             elif len(digits) == 10:
                 area_code = digits[:3]
+                exchange = digits[3:6]
             else:
+                return True
+
+            # NANP rules: valid US area codes & exchange codes cannot start with 0 or 1
+            if area_code[0] in ("0", "1") or exchange[0] in ("0", "1"):
                 return True
 
             # Reject US toll-free numbers (corporate support/sales, not personal PII)

@@ -11,7 +11,7 @@
 ### **Next-Generation Modular Cybersecurity Platform for Automated Vulnerability Assessment**
 *Enterprise-Grade DAST Engineered for Modern APIs, AI-Generated / Vibe-Coded Web Apps, Cloud Backends, and Supply Chains*
 
-[![Tests](https://img.shields.io/badge/tests-493%20passed-brightgreen.svg?style=flat-square)](tests/)
+[![Tests](https://img.shields.io/badge/tests-550%20passed-brightgreen.svg?style=flat-square)](tests/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg?style=flat-square)](https://www.python.org/)
 [![Go](https://img.shields.io/badge/go-1.21%2B-00ADD8.svg?style=flat-square)](engines/go/)
 [![Rust](https://img.shields.io/badge/rust-2021%20edition-dea584.svg?style=flat-square)](engines/rust/)
@@ -50,7 +50,7 @@ PhantomScan executes security operations across a **6-stage topological Pipeline
                   ▼                  ▼                   ▼                   ▼
         ┌──────────────────┐┌──────────────────┐┌──────────────────┐┌──────────────────┐
         │    Go Engine     ││   Rust Engine    ││   Node Engine    ││  Python Modules  │
-        │ (High-Concurrency││  (Native TLS/SSL ││ (Playwright DOM  ││  (38 Specialized │
+        │ (High-Concurrency││  (Native TLS/SSL ││ (Playwright DOM  ││  (45 Specialized │
         │TCP Connect Scan) ││   Cryptographic  ││   SPA & Visual   ││   Security & AI  │
         │                  ││    Inspector)    ││   Screenshots)   ││   Scanners)      │
         └─────────┬────────┘└────────┬─────────┘└────────┬─────────┘└────────┬─────────┘
@@ -149,7 +149,7 @@ python phantomscan.py --target example.com --profile passive
 # Quick Web & API Scan
 python phantomscan.py --target example.com --profile quick
 
-# Deep Scan (Executes All 38 Modules + 150 Crawl Pages + Supply Chain Checks)
+# Deep Scan (Executes All 45 Modules + 150 Crawl Pages + Supply Chain Checks)
 python phantomscan.py --target example.com --profile deep --ports top100 --advanced
 
 # AI & Vibe-Coded Application Security Scan
@@ -176,8 +176,8 @@ python phantomscan.py --serve-verify --port 8787
 | `bug-bounty`| High-impact bounty targets | Takeovers, Smuggling, Race Conditions, Cloud Meta, SSRF |
 | `api` | API & backend audit | REST, GraphQL, tRPC, OpenAPI Ingestion, JWT, IDOR |
 | `network` | Port & service enumeration | High-concurrency Go TCP port scanner + TLS Inspector |
-| `advanced` | Comprehensive application logic | 38 Advanced Detection Modules + FindingGate™ |
-| `deep` | Exhaustive All-in-One | Full Recon + 150-Page Crawl + All 38 Modules (`force_all`) |
+| `advanced` | Comprehensive application logic | 45 Advanced Detection Modules + FindingGate™ |
+| `deep` | Exhaustive All-in-One | Full Recon + 150-Page Crawl + All 45 Modules (`force_all`) |
 | `ai` | AI / Vibe-Coded web apps | BaaS RLS, tRPC, Secret Entropy, Slopsquatting, Prompt APIs |
 | `diff` | Environment comparison | Differential posture analysis between Staging and Production |
 
@@ -185,7 +185,7 @@ python phantomscan.py --serve-verify --port 8787
 
 ## Enterprise Reporting & Telemetry
 
-PhantomScan produces rich, self-contained **interactive HTML dashboards**, OASIS **SARIF v2.1.0** for GitHub Code Scanning, machine-readable **JSON**, and comprehensive 11-column **CSV** audit reports:
+PhantomScan produces rich, self-contained **interactive HTML dashboards**, OASIS **SARIF v2.1.0** for GitHub Code Scanning, machine-readable **JSON**, and comprehensive 13-column **CSV** audit reports:
 
 - **Executive Posture Dashboard**: CVSS v3.1 score grade (`A` through `F`), category breakdown, and positive defense bonuses.
 - **Executed Modules Telemetry**: Real-time log of every executed module displaying execution phase, runtime engine, duration, status, and finding counts.
@@ -198,7 +198,7 @@ PhantomScan produces rich, self-contained **interactive HTML dashboards**, OASIS
 reports/
 ├── example.com_20260909_120000.html         # Interactive visual dashboard (w/ PDF, JSON, CSV, SARIF downloads)
 ├── example.com_20260909_120000.json         # Machine-readable scan data & telemetry
-├── example.com_20260909_120000.csv          # 11-column security audit spreadsheet
+├── example.com_20260909_120000.csv          # 13-column security audit spreadsheet
 ├── example.com_20260909_120000.sarif.json   # OASIS SARIF v2.1.0 GitHub Code Scanning report
 └── fp_log_example.com_20260909.json         # FindingGate™ suppression audit trail
 ```
@@ -210,7 +210,7 @@ reports/
 PhantomScan enforces rigorous automated test coverage across all subsystems:
 
 ```bash
-# Run full automated test suite (461 Passing Tests across unit, integration & contract suites)
+# Run full automated test suite (550 Passing Python Tests + Rust & Node engine tests)
 pytest -v
 
 # Run false-positive regression tests

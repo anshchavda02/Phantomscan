@@ -78,8 +78,8 @@ class CatchAllDetector:
                 else:
                     body = str(response)
 
-                # Confirm it's actually a page not just empty 200
-                if len(body) > 100:
+                # Confirm it's actually a non-empty catch-all page (handles short JSON/HTML stubs too)
+                if len(body.strip()) > 10:
                     return CatchAllResult(
                         has_catch_all=True,
                         baseline_body_length=len(body),
@@ -109,5 +109,5 @@ class CatchAllDetector:
 
     def is_catch_all(self, status: int = 200, body: str = "", content_type: str = "text/html") -> bool:
         """Helper to test if a response matches catch-all conditions."""
-        return status == 200 and len(body) > 100 and "text/html" in content_type
+        return status == 200 and len(body.strip()) > 10 and "text/html" in content_type.lower()
 

@@ -131,7 +131,7 @@ class AINarrativeReporter:
             f for f in findings
             if str(f.get("category", "")).lower() not in ("reporting", "compliance")
             and not str(f.get("id", "")).upper().startswith((
-                "COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "VULN-CHAIN-",
+                "COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "VULN-CHAIN-", "CHAIN-",
                 "SCAN-STATUS-", "PORT-SCAN-", "SSL-INFO-", "EXCLUDED-"
             ))
             and not f.get("suppression_reason")

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
+import copy
 import json
 import logging
 import os
@@ -54,7 +56,7 @@ from phantomscan.reporting import (
     write_pdf_report,
 )
 from phantomscan.scanners import inspect_tls, scan_ports
-from phantomscan.scope import parse_target, root_domain
+from phantomscan.scope import ScopePolicy, parse_target, root_domain
 from phantomscan.advanced_scan import run_advanced_modules
 from phantomscan.http_client import RobustHTTPClient, http_client
 from phantomscan.js_analyzer import JSRouteExtractor
@@ -99,6 +101,8 @@ def cprint(text: str, color: str = "cyan") -> None:
 
 def _finding_key(f: dict[str, Any]) -> str:
     parts = [
+        str(f.get("id", "")),
+        str(f.get("target", "")),
         str(f.get("title", "")),
         str(f.get("module", "")),
         str(f.get("severity", "")),
@@ -119,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the CLI parser."""
     parser = argparse.ArgumentParser(
         prog="phantomscan", 
-        description=f"PhantomScan v{__version__} - Advanced Polyglot Vulnerability Scanner (38+ Modules)",
+        description=f"PhantomScan v{__version__} - Advanced Polyglot Vulnerability Scanner (45 Modules)",
         formatter_class=argparse.RawTextHelpFormatter
     )
     
@@ -133,15 +137,16 @@ def build_parser() -> argparse.ArgumentParser:
     scan_group.add_argument(
         "--profile",
         default="quick",
-        choices=["quick", "full", "passive", "owasp", "bug-bounty", "api", "network", "advanced", "deep", "deepscan"],
+        choices=["quick", "full", "passive", "owasp", "bug-bounty", "api", "network", "advanced", "deep", "deepscan", "monitor"],
         help="Scan profile to execute:\n"
              "  quick      - Fast HTTP checks, top 100 ports, basic TLS\n"
              "  full       - Deep web analysis, full TLS, concurrent port scan, YAML engine\n"
              "  passive    - Safe DNS/email checks & Deep Web without active fuzzing\n"
              "  api        - API-focused HTTP analysis without web crawling\n"
              "  network    - Intensive Go port-scanner focused profile\n"
-             "  advanced   - Run 35 advanced security modules (Logic, IDOR, AI/Vibe-Coded, Takeover, PII, etc.)\n"
-             "  deep/deepscan - Comprehensive all-in-one scan: Full reconnaissance, deep crawling, port scan, TLS, and all 35+ advanced security modules"
+             "  monitor    - Continuous posture baseline diffing and alerting\n"
+             "  advanced   - Run 40+ advanced security modules (Logic, IDOR, AI/Vibe-Coded, Takeover, PII, etc.)\n"
+             "  deep/deepscan - Comprehensive all-in-one scan: Full reconnaissance, deep crawling, port scan, TLS, and all 40+ advanced security modules"
     )
     scan_group.add_argument("--ports", default="top100", help="Ports to scan (e.g., 'top100', 'top1000', or '80,443,8080')")
     scan_group.add_argument("--proxy", help="Start Passive Proxy Mode on HOST:PORT (e.g., 127.0.0.1:8080) to intercept and feed browser traffic to the YAML engine")
@@ -326,6 +331,9 @@ def setup_logger(
     return logger
 
 
+_SCAN_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("phantomscan_deadline", default=None)
+
+
 async def timed_step(
     name: str,
     logger: logging.Logger,
@@ -336,12 +344,23 @@ async def timed_step(
     returns_tuple: bool = False,
     **kwargs: Any,
 ) -> Any:
-    """Run and time one scan step, catching recoverable errors."""
+    """Run and time one scan step, catching recoverable errors and enforcing time budget."""
     started = time.perf_counter()
+    deadline = _SCAN_DEADLINE.get()
+    if deadline is not None and started >= deadline:
+        logger.warning("Time budget exhausted before '%s'; skipping step for partial results", name)
+        observations.append(
+            Observation(f"{name.lower().replace(' ', '_')}_skipped", "time_budget_exceeded", "orchestrator").to_dict()
+        )
+        return ([], []) if returns_tuple else []
 
     async def _run_func() -> Any:
         try:
-            return await func(*args, **kwargs)
+            coro = func(*args, **kwargs)
+            if deadline is not None:
+                remaining = max(0.5, deadline - time.perf_counter())
+                return await asyncio.wait_for(coro, timeout=remaining)
+            return await coro
         except (OSError, TimeoutError, ValueError, RuntimeError, Exception) as exc:
             logger.exception("%s failed: %s", name, exc)
             observations.append(
@@ -374,6 +393,7 @@ async def scan_one(
     args: argparse.Namespace, target_value: str, root: Path, cfg: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Run one authorised scan and return the full report dict."""
+    args = copy.copy(args)
     if cfg is None:
         cfg = load_config(getattr(args, "config", None) or (root / "config.yaml"))
 
@@ -384,6 +404,13 @@ async def scan_one(
             args.ports = "top1000"
     elif getattr(args, "ports", "top100") == "top100" and getattr(args, "profile", "") in port_profile_map:
         args.ports = port_profile_map[args.profile]
+
+    budget_val = getattr(args, "time_budget", None) or cfg.get("performance", {}).get("time_budget_seconds")
+    deadline_token = (
+        _SCAN_DEADLINE.set(time.perf_counter() + float(budget_val))
+        if budget_val is not None and float(budget_val) > 0
+        else None
+    )
 
     target = parse_target(target_value)
     logger = setup_logger(root, target.host, args.debug, args.log_file)
@@ -487,7 +514,14 @@ async def scan_one(
             observations.append(Observation("smart_proxy_routed", resolved_proxy, "routing").to_dict())
             # Retry HTTP analysis through the resolved proxy!
             retry_obs, retry_findings = await fetch_headers(target, 10.0, logger, active_proxy)
-            observations.extend(item.to_dict() for item in retry_obs)
+            retry_obs_dicts = [item.to_dict() for item in retry_obs]
+            retry_succeeded = (
+                any(o.get("name") in ("http_status", "effective_url") for o in retry_obs_dicts)
+                and not any(o.get("name") == "http_error" for o in retry_obs_dicts)
+            )
+            if retry_succeeded:
+                observations = [o for o in observations if o.get("name") != "http_error"]
+            observations.extend(retry_obs_dicts)
             findings.extend(item.to_dict() for item in retry_findings)
 
     # Resolve the effective base URL from the HTTP result
@@ -616,6 +650,16 @@ async def scan_one(
                 item.to_dict() if hasattr(item, "to_dict") else item
                 for item in crawl_obs
             )
+            if effective_url.startswith("http://") and not target.has_explicit_scheme:
+                crawler_https = any(
+                    isinstance(o, dict)
+                    and o.get("name") == "discovered_urls"
+                    and isinstance(o.get("value"), list)
+                    and any(isinstance(u, str) and u.lower().startswith(f"https://{target.host.lower()}") for u in o["value"][:15])
+                    for o in observations
+                )
+                if crawler_https:
+                    effective_url = f"https://{target.netloc}"
 
     # Deep web analysis (sensitive paths, CORS, disclosures, redirect)
     DEEP_PROFILES = ("full", "bug-bounty", "owasp", "advanced", "deep", "deepscan")
@@ -633,10 +677,11 @@ async def scan_one(
                 for f in deep_findings
             )
 
-    if args.profile != "network":
+    # Avoid duplicate execution when deep_analyze_web already runs TemplateScanner on rules/
+    if args.profile not in ("network", "passive") and args.profile not in DEEP_PROFILES:
         yaml_findings = await timed_step(
             "YAML vulnerability rules", logger, observations, args.silent,
-            run_yaml_rules, effective_url, observations
+            run_yaml_rules, effective_url, observations, proxy=active_proxy,
         )
         if isinstance(yaml_findings, list):
             findings.extend(
@@ -675,9 +720,21 @@ async def scan_one(
             observations.append(Observation("known_platform", platform, "data").to_dict())
 
     # ── Active scan phase ─────────────────────────────────────────────────────
+    engine_headers: dict[str, str] = {}
+    if getattr(args, "auth_cookie", None):
+        engine_headers["Cookie"] = str(args.auth_cookie)
+    if getattr(args, "auth_token", None):
+        _tok = str(args.auth_token).strip()
+        engine_headers["Authorization"] = _tok if (_tok.lower().startswith("bearer ") or " " in _tok) else f"Bearer {_tok}"
+
     request: dict[str, Any] = {
         "schema": "phantomscan.request.v1",
         "target": target.host,
+        "effective_url": effective_url,
+        "url": effective_url,
+        "port": target.port,
+        "proxy": active_proxy,
+        "headers": engine_headers or None,
         "target_type": target.target_type,
         "profile": args.profile,
         "ports": args.ports,
@@ -765,24 +822,113 @@ async def scan_one(
                 payload = node_res.to_dict()
                 db.save_engine_run(scan_id, "node-browser", node_res.status, payload)
                 observations.append(Observation("engine_node-browser", node_res.status, "engine").to_dict())
-                observations.extend(payload.get("observations", []))
+                node_obs = payload.get("observations", [])
+                observations.extend(node_obs)
                 findings.extend(payload.get("findings", []))
+                # Fold browser-rendered SPA links & script bundles so downstream crawlers/detectors see them
+                browser_urls = [
+                    u
+                    for o in node_obs
+                    if isinstance(o, dict) and o.get("name") == "browser_discovered_urls" and isinstance(o.get("value"), list)
+                    for u in o["value"]
+                    if isinstance(u, str)
+                ]
+                if browser_urls:
+                    observations.append(Observation("discovered_urls", browser_urls, "node-browser").to_dict())
+                browser_scripts = [
+                    s
+                    for o in node_obs
+                    if isinstance(o, dict) and o.get("name") == "browser_js_bundles" and isinstance(o.get("value"), list)
+                    for s in o["value"]
+                    if isinstance(s, str)
+                ]
+                if browser_scripts:
+                    observations.append(Observation("scripts", browser_scripts, "node-browser").to_dict())
                 for warning in payload.get("warnings", []):
                     observations.append(Observation("node-browser_warning", warning, "engine").to_dict())
                     logger.warning("node-browser warning: %s", warning)
                     if not args.silent:
                         cprint(f"[!] node-browser: {warning}", "yellow")
 
+    # Recover reachability & effective HTTPS URL if downstream crawler / browser / TLS succeeded after an initial HTTP timeout
+    browser_status_val = next(
+        (o.get("value") for o in observations if isinstance(o, dict) and o.get("name") == "browser_status" and o.get("value")),
+        None,
+    )
+    crawled_count = next(
+        (int(o.get("value") or 0) for o in observations if isinstance(o, dict) and o.get("name") == "crawler_pages_crawled"),
+        0,
+    )
+    tls_ok = any(
+        isinstance(o, dict)
+        and ((o.get("name") == "tls_port_reachable" and o.get("value")) or (o.get("name") == "ssl_grade" and str(o.get("value", "")).lower() not in ("", "unknown")))
+        for o in observations
+    )
+    if (browser_status_val or crawled_count > 0) and any(
+        isinstance(o, dict) and o.get("name") == "http_error" for o in observations
+    ):
+        observations = [o for o in observations if not (isinstance(o, dict) and o.get("name") == "http_error")]
+        findings = [f for f in findings if not (isinstance(f, dict) and f.get("id") == "HTTP-REQUEST-FAILED")]
+        if browser_status_val and not any(isinstance(o, dict) and o.get("name") == "http_status" for o in observations):
+            observations.append(Observation("http_status", browser_status_val, "recovery").to_dict())
+            observations.append(Observation("http_response_time_ms", 1, "recovery").to_dict())
+        observations.append(Observation("reachability_recovered", True, "recovery").to_dict())
+
+    discovered_https = any(
+        isinstance(o, dict)
+        and o.get("name") in ("discovered_urls", "browser_discovered_urls")
+        and isinstance(o.get("value"), list)
+        and any(isinstance(u, str) and u.lower().startswith(f"https://{target.host.lower()}") for u in o["value"][:15])
+        for o in observations
+    )
+    if effective_url.startswith("http://") and not target.has_explicit_scheme and (discovered_https or (tls_ok and bool(browser_status_val))):
+        effective_url = f"https://{target.netloc}"
+        observations.append(Observation("effective_url", effective_url, "recovery").to_dict())
+        observations.append(Observation("effective_scheme", "https", "recovery").to_dict())
+
+    # Refresh technology fingerprint after native engines (Go ports, Rust TLS, Node SPA DOM) complete
+    refreshed_tech_input = [
+        item if isinstance(item, Observation)
+        else Observation(str(item.get("name", "")), item.get("value"), str(item.get("source", "")))
+        for item in observations
+    ]
+    refreshed_tech_obs = detect_technologies(refreshed_tech_input)
+    if refreshed_tech_obs:
+        observations.extend(item.to_dict() for item in refreshed_tech_obs)
+
+    # ── Promote explicit feature flags into active module execution ───────────
+    extra_flag_modules: list[str] = []
+    if getattr(args, "cve", False):
+        extra_flag_modules.append("cve_engine")
+    if getattr(args, "test_login_protection", False):
+        extra_flag_modules.append("anti_automation")
+    if getattr(args, "multi_role_scan", False) or getattr(args, "auth_profile", None):
+        extra_flag_modules.append("auth_profiles")
+
+    effective_modules_arg = getattr(args, "modules", None)
+    if extra_flag_modules:
+        if effective_modules_arg:
+            cur = [m.strip() for m in effective_modules_arg.split(",") if m.strip()]
+            for em in extra_flag_modules:
+                if em not in cur:
+                    cur.append(em)
+            effective_modules_arg = ",".join(cur)
+        elif not args.advanced and args.profile not in ("advanced", "deep", "deepscan", "monitor", "owasp", "api", "bug-bounty", "full"):
+            effective_modules_arg = ",".join(extra_flag_modules)
+
     # ── Advanced modules phase ────────────────────────────────────────────────
     ACTIVE_PROFILES = ("advanced", "deep", "deepscan", "monitor", "owasp", "api", "bug-bounty", "full")
-    if args.advanced or args.modules or args.profile in ACTIVE_PROFILES:
+    if args.advanced or effective_modules_arg or args.profile in ACTIVE_PROFILES:
         proxy_url = getattr(args, "upstream_proxy", None)
         timeout_sec = getattr(args, "timeout", 10.0)
-        client = RobustHTTPClient(proxy=proxy_url, timeout_seconds=timeout_sec)
+        scan_scope = ScopePolicy(target=target, allow_local=target.is_local)
+        client = RobustHTTPClient(scope_policy=scan_scope, proxy=proxy_url, timeout_seconds=timeout_sec)
+        if engine_headers:
+            client.set_auth_context(headers=engine_headers)
         await client.start()
         try:
-            adv_profile = args.modules if args.modules else args.profile
-            if args.advanced and adv_profile not in ACTIVE_PROFILES and not args.modules:
+            adv_profile = effective_modules_arg if effective_modules_arg else args.profile
+            if args.advanced and adv_profile not in ACTIVE_PROFILES and not effective_modules_arg:
                 adv_profile = "advanced"
 
             is_deep = adv_profile in ("deep", "deepscan")
@@ -803,6 +949,7 @@ async def scan_one(
                 getattr(args, "check_slopsquatting", False) or is_deep,
                 max_concurrency=cfg.get("performance", {}).get("max_concurrent_modules_per_tier", 15),
                 force_all=is_deep,
+                cvss_min=getattr(args, "cvss_min", 0.0),
                 returns_tuple=True,
             )
             seen_keys = {
@@ -851,7 +998,7 @@ async def scan_one(
         findings=findings,
         observations=observations,
         data_dir=root / "data",
-        target_host=root_domain(target.host),
+        target_host=target.host,
         include_medium=include_medium,
         include_low=include_low,
         fp_log_path=root / "reports" / f"fp_log_{safe_target}_{ts_str}.json",
@@ -859,17 +1006,61 @@ async def scan_one(
     pipeline_state.mark_gated()
     pipeline_state.mark_fp_processed()
 
-    # Refresh compliance and AI narrative findings on clean, post-processed final findings
+    # Re-correlate exploit chains & attack paths strictly over surviving (post-suppression) findings
     from phantomscan.modules.compliance import ComplianceReporter
     from phantomscan.modules.ai_narrative import AINarrativeReporter
+    from phantomscan.modules.vuln_chain import VulnChainEngine
+    from phantomscan.modules.attack_path import AttackPathBuilder
+    from phantomscan.modules.finding_gate import gate_finding
 
+    had_chain_phase = any(
+        str(f.get("id", "")).startswith("CHAIN-") or str(f.get("id", "")).startswith("ATTACK-PATH-")
+        for f in findings + suppressed_findings
+    )
     final_findings = [
         f for f in final_findings
         if not (
             str(f.get("id", "")).startswith("COMPLIANCE-")
             or str(f.get("id", "")).startswith("AI-NARRATIVE-")
+            or (
+                had_chain_phase
+                and (
+                    str(f.get("id", "")).startswith("CHAIN-")
+                    or str(f.get("id", "")).startswith("ATTACK-PATH-")
+                )
+            )
         )
     ]
+    if had_chain_phase or args.advanced or args.profile in ACTIVE_PROFILES:
+        refreshed_chains = VulnChainEngine().analyze_chains(final_findings)
+        gated_chains: list[dict[str, Any]] = []
+        existing_chain_ids = {str(f.get("id", "")) for f in final_findings}
+        conf_floor = 1 if include_low else 2 if include_medium else 3
+        conf_rank = {"high": 3, "medium": 2, "low": 1}
+        for cf in refreshed_chains:
+            if not isinstance(cf, dict):
+                continue
+            cf.setdefault("target", effective_url)
+            gated_cf = gate_finding(cf)
+            if (
+                gated_cf
+                and gated_cf.get("id") not in existing_chain_ids
+                and conf_rank.get(str(gated_cf.get("confidence", "medium")).lower(), 2) >= conf_floor
+            ):
+                existing_chain_ids.add(str(gated_cf["id"]))
+                gated_chains.append(gated_cf)
+                final_findings.append(gated_cf)
+        refreshed_paths = await AttackPathBuilder().run(
+            base_url=effective_url, observations=observations, findings=final_findings
+        )
+        for pf in refreshed_paths or []:
+            if not isinstance(pf, dict):
+                continue
+            pf.setdefault("target", effective_url)
+            gated_pf = gate_finding(pf)
+            if gated_pf and gated_pf.get("id") not in existing_chain_ids:
+                existing_chain_ids.add(str(gated_pf["id"]))
+                final_findings.append(gated_pf)
     comp_rep = ComplianceReporter()
     comp_findings = comp_rep.generate_compliance_report(final_findings, effective_url)
     final_findings.extend(comp_findings)
@@ -890,6 +1081,36 @@ async def scan_one(
     # ENFORCE ORDER: FindingGate -> FP PostProcessor -> Score Engine
     assert_pipeline_order(pipeline_state)
     pipeline_state.mark_score_calculated()
+
+    # Dispatch ticketing/webhook alerts if requested via CLI flags
+    ticket_provider = getattr(args, "ticket_provider", None)
+    if not ticket_provider and getattr(args, "slack_webhook", None):
+        ticket_provider = "slack"
+    elif not ticket_provider and getattr(args, "teams_webhook", None):
+        ticket_provider = "teams"
+    if ticket_provider:
+        try:
+            from phantomscan.modules.ticketing import TicketConfig, TicketingIntegration
+            auto_sev_raw = getattr(args, "auto_ticket", None) or "critical,high"
+            min_sevs = tuple(s.strip().lower() for s in auto_sev_raw.split(",") if s.strip()) or ("critical", "high")
+            t_cfg = TicketConfig(
+                provider=ticket_provider,
+                jira_url=getattr(args, "jira_url", "") or "",
+                jira_user=getattr(args, "jira_user", "") or "",
+                jira_token=getattr(args, "jira_token", "") or "",
+                jira_project=getattr(args, "jira_project", "SEC") or "SEC",
+                slack_webhook_url=getattr(args, "slack_webhook", "") or "",
+                teams_webhook_url=getattr(args, "teams_webhook", "") or "",
+                min_severity=min_sevs,
+            )
+            async with http_client(proxy=active_proxy, timeout_seconds=10.0) as t_client:
+                t_results = await TicketingIntegration(http=t_client).create_tickets(final_findings, t_cfg)
+                observations.append(Observation("tickets_dispatched", len(t_results), "ticketing").to_dict())
+        except Exception as t_exc:
+            logger.warning("Ticketing dispatch failed: %s", t_exc)
+
+    if deadline_token is not None:
+        _SCAN_DEADLINE.reset(deadline_token)
 
     platform = load_known_platform(root / "data", root_domain(target.host))
     final_score = score(final_findings, observations, platform=platform)

@@ -218,7 +218,8 @@ async def test_idor_detector_flags_sequential_ids():
 
     async def mock_get(url, **kwargs):
         if "artist=" in url or "userinfo.php" in url or "cart.php" in url:
-            return make_result(url=url, status=200, headers={}, body="Profile data: username=test user_id=1 email=user@test.com balance=100")
+            suffix = "2" if "artist=2" in url else "1"
+            return make_result(url=url, status=200, headers={}, body=f"Profile data: username=user{suffix} user_id={suffix} email=user{suffix}@test.com balance={suffix}00")
         return make_result(url=url, status=200, headers={}, body="Default page")
 
     mock_http.get = AsyncMock(side_effect=mock_get)

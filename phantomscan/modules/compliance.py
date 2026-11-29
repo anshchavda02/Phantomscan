@@ -38,7 +38,7 @@ OWASP_TOP10_2021 = {
         "keywords": [
             "sql injection", "sqli", "cross-site scripting", "xss", "command injection",
             "ssti", "prototype pollution", "graphql injection", "nosql injection",
-            "ldap injection", "code injection", "rce",
+            "ldap injection", "code injection", "remote code execution",
         ],
     },
     "A04:2021": {
@@ -312,8 +312,8 @@ class ComplianceReporter:
             f for f in findings
             if str(f.get("category", "")).lower() not in ("reporting", "compliance")
             and not str(f.get("id", "")).upper().startswith((
-                "COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "VULN-CHAIN-",
-                "SCAN-STATUS-", "PORT-SCAN-", "SSL-INFO-", "EXCLUDED-"
+                "COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "CHAIN-",
+                "VULN-CHAIN-", "SCAN-STATUS-", "PORT-SCAN-", "SSL-INFO-", "EXCLUDED-"
             ))
             and not f.get("suppression_reason")
             and not f.get("false_positive")
@@ -355,12 +355,14 @@ class ComplianceReporter:
                     if control_id in ("A02:2021", "4.1", "SC-8", "SC-13"):
                         cwe_match = True
 
+                # Only search title, category, id, cwe, and owasp_category.
+                # Searching evidence and recommendation fields caused cross-contamination
+                # where recommendation text like "source code review" or "enforce security"
+                # would match keywords like "rce" (inside "source"/"force"/"resource").
                 text = (
                     f"{f.get('title', '')} {f.get('category', '')} "
                     f"{raw_id} {norm_id} "
-                    f"{f.get('description', '')} {f.get('evidence', '')} "
-                    f"{f.get('cwe', '')} {f.get('owasp_category', '')} "
-                    f"{f.get('recommendation', '')}"
+                    f"{f.get('cwe', '')} {f.get('owasp_category', '')}"
                 ).lower()
 
                 if (

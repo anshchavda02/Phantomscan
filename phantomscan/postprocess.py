@@ -32,6 +32,7 @@ def load_known_platform(data_dir: Path, host: str) -> dict[str, Any] | None:
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     platforms = payload.get("platforms", {})
+    import fnmatch
     if isinstance(platforms, dict):
         direct = platforms.get(clean_host) or (platforms.get(r_domain) if r_domain else None)
         if direct:
@@ -39,14 +40,28 @@ def load_known_platform(data_dir: Path, host: str) -> dict[str, Any] | None:
             return direct
         for domain, entry in platforms.items():
             aliases = set(entry.get("aliases", []))
-            if clean_host == domain or clean_host in aliases or clean_host.endswith(f".{domain}") or (r_domain and (r_domain == domain or r_domain in aliases)):
+            if (
+                clean_host == domain
+                or clean_host in aliases
+                or clean_host.endswith(f".{domain}")
+                or (r_domain and (r_domain == domain or r_domain in aliases))
+                or fnmatch.fnmatchcase(clean_host, domain.lower())
+                or any(fnmatch.fnmatchcase(clean_host, a.lower()) for a in aliases)
+            ):
                 entry.setdefault("domain", domain)
                 return entry
     if isinstance(platforms, list):
         for entry in platforms:
             domain = entry.get("domain", "")
             aliases = set(entry.get("aliases", []))
-            if clean_host == domain or clean_host in aliases or clean_host.endswith(f".{domain}") or (r_domain and (r_domain == domain or r_domain in aliases)):
+            if (
+                clean_host == domain
+                or clean_host in aliases
+                or clean_host.endswith(f".{domain}")
+                or (r_domain and (r_domain == domain or r_domain in aliases))
+                or fnmatch.fnmatchcase(clean_host, domain.lower())
+                or any(fnmatch.fnmatchcase(clean_host, a.lower()) for a in aliases)
+            ):
                 return entry
     return None
 
@@ -129,7 +144,20 @@ def post_process(
             continue
 
         # Rule 8: Analytics Cookie Downgrade
-        if any(c in title.lower() or c in str(enriched.get("evidence", "")).lower() for c in ("_ga", "_gid", "_fbp", "_hjid", "nid", "ide")):
+        # Only match whole cookie names. Previous substrings "nid" and "ide"
+        # falsely matched words like "invalid", "provider", "identifier",
+        # "credentials", "override", silently downgrading real critical findings.
+        # Restrict to cookie-category findings to avoid cross-category collisions.
+        _analytics_cookies = {"_ga", "_gid", "_fbp", "_hjid", "NID", "IDE", "_gat", "__utma", "__utmz"}
+        _is_cookie_finding = (
+            enriched.get("category") == "cookie"
+            or "cookie" in title.lower()
+        )
+        if _is_cookie_finding and any(
+            c in str(enriched.get("evidence", "")).split()
+            or c.lower() in title.lower().split()
+            for c in _analytics_cookies
+        ):
             enriched["severity"] = "info"
 
         if floors.get(confidence, 2) < floors[confidence_floor]:
@@ -145,14 +173,29 @@ def post_process(
 
 
 
+def _has_http_success(observations: list[Any]) -> bool:
+    """Return True if HTTP reachability succeeded via direct fetch, crawler, or headless browser."""
+    return any(
+        (str(_get_obs_field(item, "name")) in ("http_status", "http_response_time_ms", "browser_status") and _get_obs_field(item, "value"))
+        or (str(_get_obs_field(item, "name")) == "crawler_pages_crawled" and int(_get_obs_field(item, "value") or 0) > 0)
+        for item in observations
+    )
+
+
 def score(
     findings: list[dict[str, Any]],
     observations: list[dict[str, Any]] | None = None,
     platform: dict[str, Any] | None = None,
 ) -> int:
     """Calculate a score from real confirmed findings, scan completeness, and known platform baseline."""
+    _META_PREFIXES = ("COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-", "CHAIN-")
+    eval_findings = [
+        item for item in findings
+        if str(item.get("category", "")).lower() not in ("reporting", "compliance", "vuln-chain")
+        and not str(item.get("id", "")).upper().startswith(_META_PREFIXES)
+    ]
     totals = {key: 0 for key in DEDUCTIONS}
-    for item in findings:
+    for item in eval_findings:
         severity = str(item.get("severity", "info")).lower()
         if severity in totals:
             totals[severity] = min(DEDUCTION_CAPS[severity], totals[severity] + DEDUCTIONS[severity])
@@ -170,11 +213,8 @@ def score(
             is_local = True
             break
 
-    # If the target HTTP service was completely unreachable or failed, fail scan score
-    has_http_success = any(
-        str(_get_obs_field(item, "name")) in ("http_status", "http_response_time_ms")
-        for item in obs
-    )
+    # If the target HTTP service was completely unreachable or failed (with neither direct HTTP nor browser/crawler success), fail scan score
+    has_http_success = _has_http_success(obs)
     has_unreachable_finding = any(
         item.get("id") in ("HTTP-REQUEST-FAILED", "TARGET-UNREACHABLE") for item in findings
     )
@@ -190,15 +230,24 @@ def score(
     # Extract SSL grade from structured observation
     ssl_grade = _extract_ssl_grade(obs)
 
-    # Extract verified HTTPS status
+    # Extract verified HTTPS status (direct HTTP, recovered browser/crawler URLs, or verified TLS)
     is_https = False
+    has_tls_port = False
     for item in obs:
         name = str(_get_obs_field(item, "name", "")).lower()
-        val = str(_get_obs_field(item, "value", "")).lower()
+        val_raw = _get_obs_field(item, "value", "")
+        val = str(val_raw).lower()
         if name in ("effective_scheme", "scheme") and val == "https":
             is_https = True
-        elif name in ("http_url", "effective_url") and val.startswith("https://") and "http_error" not in obs_names:
+        elif name in ("http_url", "effective_url") and val.startswith("https://") and ("http_error" not in obs_names or has_http_success):
             is_https = True
+        elif name == "tls_port_reachable" and val_raw:
+            has_tls_port = True
+        elif name in ("browser_discovered_urls", "discovered_urls") and isinstance(val_raw, list):
+            if any(isinstance(u, str) and u.lower().startswith("https://") for u in val_raw[:10]):
+                is_https = True
+    if has_tls_port and ssl_grade and ssl_grade not in ("f", "unknown"):
+        is_https = True
 
     # PR-S02: Positive Security Bonuses
     bonus_total = 0
@@ -210,18 +259,44 @@ def score(
             bonus_total += 10
             if ssl_grade in ("a+", "a"):
                 bonus_total += 5
-    # WAF detected: +5
-    if any(
-        any(w in str(_get_obs_field(item, "value")).lower() for w in ("cloudflare", "waf", "shield", "armor", "aws", "imperva", "modsecurity"))
-        for item in obs
-        if "waf" in str(_get_obs_field(item, "name")).lower()
+    def _has_edge_signal(obs_key: str, obs_words: tuple[str, ...], banner_words: tuple[str, ...], tech_words: tuple[str, ...]) -> bool:
+        if any(
+            any(w in str(_get_obs_field(item, "value")).lower() for w in obs_words)
+            for item in obs
+            if obs_key in str(_get_obs_field(item, "name")).lower()
+        ):
+            return True
+        for item in obs:
+            oname = str(_get_obs_field(item, "name")).lower()
+            oval = _get_obs_field(item, "value")
+            if oname == "port_scan_results" and isinstance(oval, list):
+                if any(isinstance(p, dict) and any(w in str(p.get("banner", "")).lower() for w in banner_words) for p in oval):
+                    return True
+            elif oname == "technologies" and isinstance(oval, list):
+                if any(
+                    isinstance(t, dict) and any(
+                        w in str(t.get("name", "")).lower() or w in str(t.get("category", "")).lower()
+                        for w in tech_words
+                    )
+                    for t in oval
+                ):
+                    return True
+        return False
+
+    # WAF detected: +5 (direct observation, port banners, or detected technology)
+    if _has_edge_signal(
+        "waf",
+        ("cloudflare", "waf", "shield", "armor", "aws", "imperva", "modsecurity"),
+        ("cloudflare", "sucuri", "akamai", "imperva"),
+        ("waf",),
     ):
         bonus_total += 5
     # CDN detected: +3
-    if any(
-        any(c in str(_get_obs_field(item, "value")).lower() for c in ("cloudflare", "fastly", "akamai", "cloudfront", "google", "cdn"))
-        for item in obs
-        if "cdn" in str(_get_obs_field(item, "name")).lower()
+    if _has_edge_signal(
+        "cdn",
+        ("cloudflare", "fastly", "akamai", "cloudfront", "google", "cdn"),
+        ("cloudflare", "fastly", "akamai", "cloudfront"),
+        ("cloudflare", "fastly", "akamai", "cloudfront", "cdn"),
     ):
         bonus_total += 3
 
@@ -230,14 +305,14 @@ def score(
     total_deductions = sum(totals.values()) + completeness_penalty
     value = base_score - total_deductions
 
-    # Apply strict caps based on existing finding severities
-    severities = {str(item.get("severity", "info")).lower() for item in findings}
+    # Apply strict caps based on existing real finding severities
+    severities = {str(item.get("severity", "info")).lower() for item in eval_findings}
     if "critical" in severities:
         value = min(value, 35)  # Critical findings strictly cap at Grade F (<= 35)
     elif "high" in severities:
         value = min(value, 55)  # High findings strictly cap at Grade D (<= 55)
     elif "medium" in severities:
-        med_count = sum(1 for item in findings if str(item.get("severity", "")).lower() == "medium")
+        med_count = sum(1 for item in eval_findings if str(item.get("severity", "")).lower() == "medium")
         if med_count >= 3:
             value = min(value, 65)  # 3+ medium findings cap at Grade D (<= 65)
         elif med_count >= 2:
@@ -246,7 +321,7 @@ def score(
             value = min(value, 92)  # 1 medium finding allows up to 92
     elif "low" in severities:
         value = min(value, 90)
-    elif findings:
+    elif eval_findings:
         value = min(value, 99)
 
     # Enforce platform minimum score
@@ -316,7 +391,8 @@ def _suppression_reason(
     if platform:
         for suppressed in platform.get("suppress_findings", []):
             sup_low = suppressed.lower()
-            if sup_low in normalized or normalized in sup_low:
+            sup_stem = sup_low[:-9].strip() if sup_low.endswith(" detected") else sup_low
+            if sup_low in normalized or normalized in sup_low or (sup_stem and sup_stem in normalized):
                 return f"Known platform context: {platform.get('domain', 'platform')}"
 
     # Rule 2: Email Root Domain Recheck
@@ -349,7 +425,8 @@ def _suppression_reason(
 
     # Rule 6: CVE Hard Filters
     if finding and (finding.get("category") == "cve" or "cve" in str(finding.get("id", "")).lower()):
-        cvss = finding.get("cvss")
+        # Check both cvss and cvss_score fields (cvss_score is used by CVEEngine)
+        cvss = finding.get("cvss_score") or finding.get("cvss")
         if cvss is not None and float(cvss) == 0.0:
             return "CVE hard filter: CVSS score is 0.0"
         if finding.get("affected_versions") == "":
@@ -361,7 +438,11 @@ def _suppression_reason(
     # Rule 7: Expired Cookie Skip
     if finding and ("cookie" in normalized or finding.get("category") == "cookie"):
         evidence_lower = str(finding.get("evidence", "")).lower()
-        if finding.get("is_expired") or "expired" in evidence_lower or "past date" in evidence_lower:
+        if (
+            finding.get("is_expired")
+            or "past date" in evidence_lower
+            or ("expired" in evidence_lower and "missing" not in evidence_lower and "httponly" not in evidence_lower)
+        ):
             return "Expired cookie skipped as harmless"
 
     return None
@@ -392,7 +473,7 @@ def _scan_completeness_penalty(observations: list[dict[str, Any]]) -> int:
             break
 
     penalty = 0
-    if "http_error" in names and not is_local:
+    if "http_error" in names and not is_local and not _has_http_success(observations):
         penalty += 8
     if ("tls_error" in names or "tls service could not be verified" in text) and not is_local:
         penalty += 6

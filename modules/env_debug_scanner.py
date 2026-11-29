@@ -98,14 +98,18 @@ class EnvDebugScanner:
         if ResponseContentValidator.is_html_page(body, content_type):
             return None
 
+        # Example / sample templates are documentation, not leaked production secrets
+        if path.endswith((".example", ".sample", ".template")):
+            return None
+
         if path.startswith("/.env"):
             found_keys = [
                 line.split("=")[0].strip()
                 for line in body.splitlines()
-                if "=" in line
+                if "=" in line and not line.lstrip().startswith("#")
                 and any(sk in line.upper() for sk in self._SENSITIVE_ENV_KEYS)
             ]
-            has_env_pattern = bool(re.search(r"^[A-Z0-9_]+=.+", body, re.MULTILINE))
+            has_env_pattern = bool(re.search(r"^[A-Z][A-Z0-9_]{1,}=.+", body, re.MULTILINE))
             if found_keys or has_env_pattern:
                 return {
                     "id": "AI-ENV-FILE-EXPOSED",
@@ -150,6 +154,16 @@ class EnvDebugScanner:
                 }
 
         if path in ("/api/debug", "/api/_debug", "/debug", "/__debug__", "/api/health/env", "/api/config"):
+            lower_b = body.lower()
+            debug_indicators = (
+                "node_env", "process.env", "stacktrace", "traceback",
+                "database", "secret", "apikey", "api_key", "private_key",
+                "debug", "environ", "db_host", "redis",
+            )
+            if path == "/api/config" and not any(ind in lower_b for ind in debug_indicators):
+                return None
+            if len(body.strip()) < 5 or not any(ind in lower_b for ind in debug_indicators + ("env", "version", "commit", "uptime", "config")):
+                return None
             return {
                 "id": "AI-DEBUG-ENDPOINT",
                 "title": f"Debug Endpoint Accessible: {path}",
@@ -172,7 +186,7 @@ class EnvDebugScanner:
             }
 
         if path == "/package.json":
-            if '"dependencies"' in body or '"devDependencies"' in body or '"name"' in body:
+            if '"dependencies"' in body or '"devDependencies"' in body or ('"name"' in body and '"version"' in body and '"scripts"' in body):
                 return {
                     "id": "AI-PACKAGE-JSON-EXPOSED",
                     "title": "package.json Publicly Accessible",

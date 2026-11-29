@@ -380,21 +380,37 @@ class AssetGraph:
                         graph.add_host(host, ip_addresses=[str(ip)])
 
             # 2. Port scans & open services
-            if name == "port_results" and isinstance(val, list):
+            if name in ("port_results", "port_scan_results") and isinstance(val, list):
                 for p_res in val:
                     if isinstance(p_res, dict):
+                        state = str(p_res.get("state", "open")).lower()
+                        if state and state not in ("open", "open|filtered"):
+                            continue
                         port_num = p_res.get("port")
                         if isinstance(port_num, int):
                             host = p_res.get("host") or (urlparse(clean_base).hostname if clean_base else "localhost")
+                            svc_name = str(p_res.get("service", ""))
+                            tls_enabled = port_num in (443, 8443, 465, 993, 995) or "https" in svc_name.lower() or "tls" in svc_name.lower()
                             graph.add_service(
                                 host=host,
                                 port=port_num,
                                 protocol=p_res.get("protocol", "tcp"),
-                                service_name=p_res.get("service", ""),
+                                service_name=svc_name,
                                 banner=p_res.get("banner", ""),
+                                tls_enabled=tls_enabled,
                                 risk_level=p_res.get("risk_level", ""),
                                 risk_note=p_res.get("risk_note", ""),
                             )
+            elif name == "open_tcp_ports" and isinstance(val, list):
+                default_host = urlparse(clean_base).hostname if clean_base else "localhost"
+                for p_item in val:
+                    if isinstance(p_item, int):
+                        graph.add_service(
+                            host=default_host or "localhost",
+                            port=p_item,
+                            protocol="tcp",
+                            tls_enabled=p_item in (443, 8443),
+                        )
 
             # 3. Technologies
             if name in ("technologies", "tech_detected") and isinstance(val, (list, dict)):
@@ -412,7 +428,7 @@ class AssetGraph:
                         graph.add_technology(name=item)
 
             # 4. URLs / Parameterized URLs
-            if name in ("parameterized_urls", "discovered_urls", "http_url") and isinstance(val, (str, list)):
+            if name in ("parameterized_urls", "discovered_urls", "http_url", "browser_discovered_urls") and isinstance(val, (str, list)):
                 url_list = [val] if isinstance(val, str) else val
                 for u in url_list:
                     if isinstance(u, str) and u.startswith("http"):
@@ -431,6 +447,15 @@ class AssetGraph:
                                     original_value=pval or "test",
                                     all_params=dict(all_p),
                                 )
+            elif name == "api_endpoints" and isinstance(val, list):
+                for ep in val:
+                    if isinstance(ep, dict) and ep.get("url"):
+                        ep_url = str(ep["url"])
+                        ep_method = str(ep.get("method", "GET")).upper()
+                        if ep_url.startswith("http"):
+                            graph.add_endpoint(ep_url, method=ep_method, tags=["api"])
+                    elif isinstance(ep, str) and ep.startswith("http"):
+                        graph.add_endpoint(ep, method="GET", tags=["api"])
 
             # 5. Discovered Forms
             if name == "discovered_forms" and isinstance(val, list):

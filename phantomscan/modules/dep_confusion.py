@@ -29,7 +29,9 @@ class DependencyConfusionChecker:
 
     async def run(self, **kwargs: Any) -> list[dict[str, Any]]:
         """Module interface."""
-        project_path = kwargs.get("project_path", ".")
+        project_path = kwargs.get("project_path") or kwargs.get("source_path")
+        if not project_path:
+            return []
         return await self.check_project(project_path)
 
     async def check_project(self, project_path: str) -> list[dict[str, Any]]:
@@ -38,6 +40,10 @@ class DependencyConfusionChecker:
         internal_packages: list[tuple[str, str]] = []  # (package_name, registry_type)
 
         p = Path(project_path)
+        _NON_REGISTRY_PREFIXES = (
+            "file:", "link:", "workspace:", "portal:", "git+", "git:",
+            "http://", "https://", "github:", "bitbucket:", "gitlab:",
+        )
 
         # Parse package.json
         pkg_json = p / "package.json"
@@ -49,7 +55,10 @@ class DependencyConfusionChecker:
                     **data.get("devDependencies", {}),
                     **data.get("peerDependencies", {}),
                 }
-                for name in deps:
+                for name, spec in deps.items():
+                    spec_str = str(spec or "").strip().lower()
+                    if spec_str.startswith(_NON_REGISTRY_PREFIXES):
+                        continue
                     if self.looks_internal(name):
                         internal_packages.append((name, "npm"))
             except Exception as exc:
@@ -59,11 +68,16 @@ class DependencyConfusionChecker:
         req_txt = p / "requirements.txt"
         if req_txt.exists():
             try:
-                for line in req_txt.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#"):
+                for raw_line in req_txt.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.split("#", 1)[0].strip()
+                    if not line or line.startswith("-"):
                         continue
-                    pkg = line.split("==")[0].split(">=")[0].split("<=")[0].split("~=")[0].strip()
+                    # Strip environment markers, direct URL refs, extras, and PEP 508 comparators
+                    line = line.split(";", 1)[0].split("@", 1)[0].strip()
+                    for sep in ("===", "==", "!=", "~=", ">=", "<=", ">", "<"):
+                        if sep in line:
+                            line = line.split(sep, 1)[0]
+                    pkg = line.split("[", 1)[0].strip()
                     if pkg and self.looks_internal(pkg):
                         internal_packages.append((pkg, "pypi"))
             except Exception as exc:
@@ -71,7 +85,10 @@ class DependencyConfusionChecker:
 
         for name, registry in internal_packages:
             exists = await self.check_public_registry(name, registry)
-            if exists:
+            if exists is None:
+                # Network error, timeout, rate limit, or scope block — never invent unregistered critical FPs
+                continue
+            if exists is True:
                 findings.append({
                     "id": f"DEP-CONFUSION-{name.upper().replace('@', '').replace('/', '-')}",
                     "title": f"Dependency Confusion Risk: {name}",
@@ -118,11 +135,14 @@ class DependencyConfusionChecker:
         if any(pub in name_lower for pub in _KNOWN_PUBLIC_MARKERS):
             return False
 
-        internal_keywords = ["internal", "private", "corp", "company", "custom", "core-utils", "service-client"]
+        internal_keywords = ["internal", "private", "corp", "company", "core-utils", "service-client"]
         return any(kw in name_lower for kw in internal_keywords)
 
-    async def check_public_registry(self, name: str, registry: str) -> bool:
-        """Query public registry API to check if package exists."""
+    async def check_public_registry(self, name: str, registry: str) -> bool | None:
+        """Query public registry API to check if package exists.
+
+        Returns True if found (200), False ONLY on confirmed 404, or None on error/rate-limit.
+        """
         url = (
             f"https://registry.npmjs.org/{name}"
             if registry == "npm"
@@ -130,6 +150,11 @@ class DependencyConfusionChecker:
         )
         try:
             resp = await self.http.request("GET", url, timeout=5)
-            return resp.status == 200
+            status = getattr(resp, "status", 0)
+            if status == 200:
+                return True
+            if status == 404:
+                return False
+            return None
         except Exception:
-            return False
+            return None

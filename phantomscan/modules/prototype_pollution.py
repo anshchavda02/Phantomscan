@@ -71,9 +71,9 @@ class PrototypePollutionDetector:
                         content_type = response.headers.get("content-type", "").lower()
                         is_json = "application/json" in content_type
 
-                        # Dynamic confirmation: verify injected property appears in JSON response
+                        # Dynamic confirmation: verify injected property appears in JSON state without raw __proto__ echo
                         has_dynamic_prop = dynamic_prop in body and dynamic_prop not in baseline_body
-                        has_pp_marker = has_dynamic_prop or ("phantomscan_pp" in body)
+                        has_pp_marker = has_dynamic_prop or ("phantomscan_pp" in body and '"__proto__"' not in body)
 
                         if is_json and has_pp_marker:
                             return {
@@ -123,8 +123,12 @@ class PrototypePollutionDetector:
                         return None
                     body = response.text()
                     is_json = response.headers.get("content-type", "").startswith("application/json")
-                    
-                    has_json_marker = is_json and ("\"phantomscan_pp\"" in body or "\"isAdmin\":true" in body)
+
+                    has_json_marker = (
+                        is_json
+                        and '"phantomscan_pp"' in body
+                        and '"phantomscan_pp"' not in client_baseline_body
+                    )
                     has_js_marker = (
                         ("window.phantomscan_pp" in body or "Object.prototype.phantomscan_pp" in body)
                         and "window.phantomscan_pp" not in client_baseline_body

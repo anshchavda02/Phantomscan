@@ -58,17 +58,33 @@ def parse_version_tuple(v: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
+def _parse_version_key(v: str) -> tuple[tuple[int, int], ...]:
+    """Parse version string preserving trailing patch letters (e.g. OpenSSL '1.1.1t' > '1.1.1s')."""
+    base = v.strip().split("-", 1)[0].split("+", 1)[0]
+    parts = base.split(".")
+    key: list[tuple[int, int]] = []
+    for part in parts:
+        m = re.match(r"^(\d+)([a-zA-Z]?)", part.strip())
+        if not m:
+            continue
+        num = int(m.group(1))
+        suffix = m.group(2).lower()
+        suffix_ord = (ord(suffix) - ord("a") + 1) if suffix else 0
+        key.append((num, suffix_ord))
+    return tuple(key) if key else ((0, 0),)
+
+
 def version_in_range(ver: str, vulnerable_ranges: list[tuple[str, str, str, str]]) -> bool:
     """Check if version falls within any (op1, bound1, op2, bound2) range."""
-    v_nums = parse_version_tuple(ver)
+    v_nums = _parse_version_key(ver)
     for op1, b1, op2, b2 in vulnerable_ranges:
         match1 = True
         match2 = True
         if op1 and b1:
-            b1_nums = parse_version_tuple(b1)
+            b1_nums = _parse_version_key(b1)
             max_len = max(len(v_nums), len(b1_nums))
-            v_pad = v_nums + (0,) * (max_len - len(v_nums))
-            b1_pad = b1_nums + (0,) * (max_len - len(b1_nums))
+            v_pad = v_nums + ((0, 0),) * (max_len - len(v_nums))
+            b1_pad = b1_nums + ((0, 0),) * (max_len - len(b1_nums))
             if op1 == "<":
                 match1 = v_pad < b1_pad
             elif op1 == "<=":
@@ -81,10 +97,10 @@ def version_in_range(ver: str, vulnerable_ranges: list[tuple[str, str, str, str]
                 match1 = v_pad == b1_pad
 
         if op2 and b2:
-            b2_nums = parse_version_tuple(b2)
+            b2_nums = _parse_version_key(b2)
             max_len = max(len(v_nums), len(b2_nums))
-            v_pad = v_nums + (0,) * (max_len - len(v_nums))
-            b2_pad = b2_nums + (0,) * (max_len - len(b2_nums))
+            v_pad = v_nums + ((0, 0),) * (max_len - len(v_nums))
+            b2_pad = b2_nums + ((0, 0),) * (max_len - len(b2_nums))
             if op2 == "<":
                 match2 = v_pad < b2_pad
             elif op2 == "<=":
@@ -524,33 +540,42 @@ class CVEEngine:
         version = technology.version.strip()
         cpe = build_cpe(technology)
 
-        # Normalize lookups
+        # Normalize lookups — strict exact-tuple matching only.
+        # Previous substring aliases like `"node" in vendor` falsely mapped
+        # unrelated products (node-sass, nodemon) to Node.js runtime CVEs.
+        # Similarly "spring" matched Spring Boot to Spring Framework CVEs,
+        # "php" matched phpMyAdmin to PHP runtime CVEs, etc.
         lookup_key = (vendor, product)
         cve_defs = KNOWN_CVE_DATABASE.get(lookup_key)
         if not cve_defs:
-            # Fallback alias matching
-            if vendor in ("php",) or product in ("php",):
-                cve_defs = KNOWN_CVE_DATABASE.get(("php", "php"))
-            elif vendor in ("apache",) or product in ("http_server", "apache"):
-                cve_defs = KNOWN_CVE_DATABASE.get(("apache", "http_server"))
-            elif vendor in ("nginx",) or product in ("nginx",):
-                cve_defs = KNOWN_CVE_DATABASE.get(("nginx", "nginx"))
-            elif vendor in ("openssl",) or product in ("openssl",):
-                cve_defs = KNOWN_CVE_DATABASE.get(("openssl", "openssl"))
-            elif "spring" in vendor or "spring" in product:
-                cve_defs = KNOWN_CVE_DATABASE.get(("spring", "spring_framework"))
-            elif "log4j" in vendor or "log4j" in product:
-                cve_defs = KNOWN_CVE_DATABASE.get(("apache", "log4j"))
-            elif "confluence" in vendor or "confluence" in product:
-                cve_defs = KNOWN_CVE_DATABASE.get(("atlassian", "confluence_server"))
-            elif "wordpress" in vendor or "wordpress" in product:
-                cve_defs = KNOWN_CVE_DATABASE.get(("wordpress", "wordpress"))
-            elif "node" in vendor or "node" in product:
-                cve_defs = KNOWN_CVE_DATABASE.get(("nodejs", "node.js"))
+            # Only use exact canonical alias tuples — no substring matching
+            _EXACT_ALIASES: dict[tuple[str, str], tuple[str, str]] = {
+                ("php", "php"): ("php", "php"),
+                ("the_php_group", "php"): ("php", "php"),
+                ("apache", "http_server"): ("apache", "http_server"),
+                ("apache", "httpd"): ("apache", "http_server"),
+                ("apache", "apache"): ("apache", "http_server"),
+                ("nginx", "nginx"): ("nginx", "nginx"),
+                ("openssl", "openssl"): ("openssl", "openssl"),
+                ("spring", "spring_framework"): ("spring", "spring_framework"),
+                ("vmware", "spring_framework"): ("spring", "spring_framework"),
+                ("apache", "log4j"): ("apache", "log4j"),
+                ("atlassian", "confluence_server"): ("atlassian", "confluence_server"),
+                ("atlassian", "confluence"): ("atlassian", "confluence_server"),
+                ("atlassian", "confluence_data_center"): ("atlassian", "confluence_server"),
+                ("wordpress", "wordpress"): ("wordpress", "wordpress"),
+                ("nodejs", "node.js"): ("nodejs", "node.js"),
+                ("node.js", "node.js"): ("nodejs", "node.js"),
+                ("nodejs", "nodejs"): ("nodejs", "node.js"),
+            }
+            canonical = _EXACT_ALIASES.get(lookup_key)
+            if canonical:
+                cve_defs = KNOWN_CVE_DATABASE.get(canonical)
 
         if not cve_defs:
             return []
 
+        v_parts = _parse_version_key(version)
         matched_findings: list[Finding] = []
         for cve_item in cve_defs:
             ranges = cve_item.get("ranges", [])
@@ -564,11 +589,21 @@ class CVEEngine:
                 refs = cve_item.get("references", [f"https://nvd.nist.gov/vuln/detail/{cve_id}"])
                 cwe = cve_item.get("cwe", "CWE-1395")
 
+                # If detected version omits patch component while fix boundary shares the same major.minor
+                # (e.g. "PHP/8.2" without patch vs "< 8.2.35"), patch status is ambiguous.
+                confidence = "high"
+                if len(v_parts) < 3 and any(
+                    (b1 and _parse_version_key(b1)[:len(v_parts)] == v_parts and len(_parse_version_key(b1)) > len(v_parts))
+                    or (b2 and _parse_version_key(b2)[:len(v_parts)] == v_parts and len(_parse_version_key(b2)) > len(v_parts))
+                    for _, b1, _, b2 in ranges
+                ):
+                    confidence = "medium"
+
                 matched_findings.append(Finding(
                     id=cve_id,
                     title=title,
                     severity=severity,
-                    confidence="high",
+                    confidence=confidence,
                     verification_method="external_verification",
                     category="cve",
                     target=target_host or f"{technology.vendor}:{technology.product}",

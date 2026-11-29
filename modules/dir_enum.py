@@ -70,24 +70,26 @@ class DirectoryEnumerator:
             if status not in [200, 403]:
                 return None
 
-            if status == 200:
-                if hasattr(response, "text"):
-                    if callable(response.text):
-                        body = response.text()
-                    else:
-                        body = str(response.text)
-                elif hasattr(response, "body"):
-                    if isinstance(response.body, bytes):
-                        body = response.body.decode("utf-8", errors="ignore")
-                    else:
-                        body = str(response.body)
+            body = ""
+            if hasattr(response, "text"):
+                if callable(response.text):
+                    body = response.text()
                 else:
-                    body = str(response)
+                    body = str(response.text)
+            elif hasattr(response, "body"):
+                if isinstance(response.body, bytes):
+                    body = response.body.decode("utf-8", errors="ignore")
+                else:
+                    body = str(response.body)
 
-                headers = getattr(response, "headers", {})
-                ct = ""
-                if isinstance(headers, dict):
-                    ct = headers.get("content-type", headers.get("Content-Type", "")).lower()
+            headers = getattr(response, "headers", {})
+            ct = ""
+            if isinstance(headers, dict):
+                ct = headers.get("content-type", headers.get("Content-Type", "")).lower()
+
+            if status == 200:
+                if not body.strip():
+                    return None
 
                 # Reject if looks like HTML catch-all
                 if ResponseContentValidator.is_html_page(body, ct):
@@ -105,6 +107,22 @@ class DirectoryEnumerator:
                     return None
 
             if status == 403:
+                # Suppress wildcard 403 / WAF block pages
+                if getattr(catch_all, "is_wildcard_403", False):
+                    return None
+                try:
+                    from phantomscan.modules.waf_detector import (
+                        _ALWAYS_WAF_SIGNATURES,
+                        classify_waf_response,
+                    )
+                    hdr_dict = headers if isinstance(headers, dict) else {}
+                    if classify_waf_response(body, status, hdr_dict) is not None:
+                        return None
+                    body_low = body.lower()
+                    if any(sig in body_low for sig in _ALWAYS_WAF_SIGNATURES):
+                        return None
+                except Exception:
+                    pass
                 title = f"Directory Exists (Access Blocked): {path}"
                 severity = "info"
                 recommendation = f"Directory {path} returned HTTP 403 Forbidden. Verify access control is intended and headers do not leak backend details."

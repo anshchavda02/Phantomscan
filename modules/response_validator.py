@@ -12,14 +12,19 @@ class ResponseContentValidator:
         """Returns True if the response is clearly an HTML page (login, error, or catch-all)."""
         if content_type and "text/html" in content_type.lower():
             return True
+        if not body:
+            return False
+        head_sample = body.lstrip()[:256].lower()
+        if head_sample.startswith(("<!doctype html", "<html")):
+            return True
         html_markers = [
-            "<!DOCTYPE", "<html", "<head>", "<body>",
-            "<form", "<div", "<script>"
+            "<!doctype", "<html", "<head", "<body",
+            "<form", "<div", "<script", "<title",
         ]
-        sample = body[:1000].lower()
+        sample = body[:4096].lower()
         marker_count = sum(
             1 for m in html_markers
-            if m.lower() in sample
+            if m in sample
         )
         return marker_count >= 3
 

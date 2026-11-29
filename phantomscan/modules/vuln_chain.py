@@ -278,10 +278,17 @@ _FINDING_TAG_MAP: dict[str, str] = {
     "no mfa": "no_mfa",
     "multi-factor": "no_mfa",
     "open redirect": "open_redirect",
-    "redirect": "open_redirect",
-    "login": "login_page",
+    "unvalidated redirect": "open_redirect",
+    # Removed bare "redirect" — it falsely matched informational findings like
+    # "HTTP-NOT-REDIRECTED-TO-HTTPS" producing phantom chains.
+    "login form": "login_page",
+    "login page": "login_page",
+    "auth-login-page": "login_page",
+    # Removed bare "login" — it falsely matched AUTH-LOGIN-DETECTED (info)
     "admin panel": "admin_panel",
-    "admin": "admin_panel",
+    "admin dashboard": "admin_panel",
+    "admin interface": "admin_panel",
+    # Removed bare "admin" — it falsely matched many unrelated findings
     # ── Vibe App / AI-Generated Application Tags ─────────────────────
     "ai-supabase-rls": "supabase_rls_missing",
     "supabase table": "supabase_rls_missing",
@@ -340,8 +347,25 @@ class VulnChainEngine:
     def analyze_chains(
         self, findings: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Return chain findings for any matched patterns."""
-        tags = self._tag_findings(findings)
+        """Return chain findings for any matched patterns.
+
+        Fixes applied:
+        - Filter out info/low/suppressed/false_positive findings before tagging.
+          Previously, informational findings like AUTH-LOGIN-DETECTED (info) or
+          HTTP-NOT-REDIRECTED-TO-HTTPS (info) would match tags like "login" and
+          "redirect", fabricating attack chains with zero real vulnerabilities.
+        """
+        # Filter out explicitly info/low, suppressed, or false-positive findings.
+        # Keep findings that omit "severity" so callers/tests passing minimal
+        # {id, title} dicts still match intended chains.
+        actionable = [
+            f for f in findings
+            if str(f.get("severity") or "medium").lower() in ("critical", "high", "medium")
+            and not f.get("suppressed")
+            and not f.get("false_positive")
+            and not f.get("suppression_reason")
+        ]
+        tags = self._tag_findings(actionable)
         chain_findings: list[dict[str, Any]] = []
 
         for chain in CHAIN_DEFINITIONS:

@@ -85,10 +85,16 @@ class SSRFDetector:
             param = param_info["name"]
             res: list[dict[str, Any]] = []
             async with sem:
-                meta_findings = await self._test_cloud_metadata(url, param, baseline_body)
+                ep_baseline = baseline_body
+                try:
+                    ep_resp = await self.http.get(url, retries=1)
+                    ep_baseline = ep_resp.text().lower()
+                except Exception:
+                    pass
+                meta_findings = await self._test_cloud_metadata(url, param, ep_baseline)
                 res.extend(meta_findings)
 
-                bypass_findings = await self._test_ssrf_bypass(url, param, baseline_body)
+                bypass_findings = await self._test_ssrf_bypass(url, param, ep_baseline)
                 res.extend(bypass_findings)
 
                 oob_findings = await self._test_blind_ssrf(url, param)
@@ -205,13 +211,15 @@ class SSRFDetector:
 
         uid, callback_url = oob_listener.generate_payload_url()
         try:
-            await self.http.get(url, params={param: callback_url}, retries=1)
+            await self.http.get(url, params={param: callback_url}, allow_redirects=False, retries=1)
         except Exception:
             pass
 
         await asyncio.sleep(0.5)
 
         if oob_listener.check_hit(uid):
+            details = oob_listener.get_hit_details(uid) if hasattr(oob_listener, "get_hit_details") else []
+            hit_info = f"\nCallback metadata: {details[0]}" if details else ""
             findings.append({
                 "id": "SSRF-BLIND-OOB",
                 "title": "Blind SSRF Confirmed",
@@ -223,7 +231,7 @@ class SSRFDetector:
                 "verification_method": "external_verification",
                 "evidence": (
                     f"Parameter: {param}\n"
-                    f"OOB callback received from target server."
+                    f"OOB callback received from target server.{hit_info}"
                 ),
                 "recommendation": (
                     "Restrict outbound requests. Use URL allowlists. "
@@ -237,41 +245,62 @@ class SSRFDetector:
     def _find_url_params(
         self, target: str, observations: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        from urllib.parse import urlparse, parse_qs, urljoin
         params: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
+        max_params = 45
 
         def add_url_param(url: str, name: str) -> None:
-            key = (url, name)
-            if key not in seen and len(params) < 30:
+            key = (url.split("?")[0], name)
+            if key not in seen and len(params) < max_params:
                 seen.add(key)
                 params.append({"url": url, "name": name})
+
+        discovered_urls: list[str] = []
+        base = target.rstrip("/")
 
         for obs in observations:
             val = obs.get("value", "")
             if isinstance(val, str) and val.startswith("http"):
-                for name in _URL_PARAM_NAMES:
-                    add_url_param(val, name)
+                discovered_urls.append(val)
             elif isinstance(val, list):
                 for item in val:
-                    if isinstance(item, str) and item.startswith("http"):
-                        for name in _URL_PARAM_NAMES:
-                            add_url_param(item, name)
+                    if isinstance(item, str):
+                        if item.startswith("http"):
+                            discovered_urls.append(item)
+                        elif item.startswith("/") and not item.startswith("//"):
+                            discovered_urls.append(urljoin(base + "/", item.lstrip("/")))
                     elif isinstance(item, dict) and "url" in item:
                         u = str(item["url"])
                         if u.startswith("http"):
-                            for name in _URL_PARAM_NAMES:
-                                add_url_param(u, name)
+                            discovered_urls.append(u)
 
-        # Common SSRF probe endpoints
-        base = target.rstrip("/")
+        # Tier 1: Real query parameters already discovered on target URLs
+        for u in discovered_urls:
+            parsed = urlparse(u)
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            for pname in qs:
+                if pname.lower() in _URL_PARAM_NAMES or any(k in pname.lower() for k in ("url", "uri", "redirect", "callback", "next", "dest", "src", "file")):
+                    add_url_param(u, pname)
+
+        # Tier 2: Common SSRF endpoint + param combinations
         for probe_path, param in [
             ("/rest/track-order", "id"),
             ("/api/track", "url"),
             ("/proxy", "url"),
             ("/fetch", "url"),
             ("/api/webhook", "url"),
+            ("/api/proxy", "url"),
+            ("/download", "url"),
+            ("/import", "url"),
         ]:
             add_url_param(f"{base}{probe_path}", param)
+
+        # Tier 3: Speculative URL parameters distributed across top discovered URLs
+        top_param_names = list(_URL_PARAM_NAMES)[:8]
+        for u in discovered_urls[:6]:
+            for name in top_param_names:
+                add_url_param(u, name)
 
         return params
 

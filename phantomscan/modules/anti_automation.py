@@ -17,8 +17,9 @@ from phantomscan.http_client import RobustHTTPClient
 logger = logging.getLogger(__name__)
 
 _CAPTCHA_MARKERS = [
-    "recaptcha", "hcaptcha", "turnstile", "g-recaptcha",
-    "captcha", "cf-turnstile", "h-captcha",
+    "g-recaptcha", "h-captcha", "cf-turnstile",
+    "recaptcha/api.js", "hcaptcha.com/1/api.js",
+    "challenges.cloudflare.com/turnstile", "captcha-widget", "captcha_image",
 ]
 
 
@@ -34,6 +35,7 @@ class AntiAutomationTester:
         base_url = kwargs.get("base_url", "")
 
         # Try to find login URLs from crawled pages and observations
+        _NON_LOGIN_SUBPATHS = ("/logout", "/signout", "/callback", "/saml", "/sso", "/forgot", "/reset", "/userinfo")
         login_urls: list[str] = []
         for obs in observations:
             name = obs.get("name", "")
@@ -42,9 +44,12 @@ class AntiAutomationTester:
                 if isinstance(urls, list):
                     for url in urls:
                         url_str = url if isinstance(url, str) else str(url)
-                        if any(kw in url_str.lower() for kw in [
+                        url_low = url_str.lower()
+                        if any(skip in url_low for skip in _NON_LOGIN_SUBPATHS):
+                            continue
+                        if any(kw in url_low for kw in [
                             "/login", "/signin", "/auth", "/account/login",
-                            "/user/login", "/wp-login", "/admin/login", "/userinfo",
+                            "/user/login", "/wp-login", "/admin/login",
                         ]):
                             login_urls.append(url_str)
             elif name == "discovered_forms":
@@ -53,7 +58,10 @@ class AntiAutomationTester:
                     for f in forms:
                         if isinstance(f, dict):
                             act = f.get("action", "")
-                            if any(kw in act.lower() for kw in ["login", "signin", "auth", "userinfo"]):
+                            act_low = act.lower()
+                            if any(skip in act_low for skip in _NON_LOGIN_SUBPATHS):
+                                continue
+                            if any(kw in act_low for kw in ["login", "signin", "auth"]):
                                 login_urls.append(act)
 
         # Also check common login paths concurrently if none found
@@ -61,8 +69,8 @@ class AntiAutomationTester:
             async def probe_login_path(path: str) -> str | None:
                 url = f"{base_url.rstrip('/')}{path}"
                 try:
-                    resp = await self.http.get(url, retries=1)
-                    if getattr(resp, "status", 0) in (200, 301, 302):
+                    resp = await self.http.get(url, retries=1, allow_redirects=False)
+                    if getattr(resp, "status", 0) == 200:
                         return url
                 except Exception:
                     pass
@@ -107,13 +115,18 @@ class AntiAutomationTester:
             return findings
 
 
-        # Test 1: CAPTCHA presence check
+        # Test 1: CAPTCHA presence check & verify endpoint is an actual live login interface
+        from phantomscan.modules.waf_detector import is_waf_block_page
         has_captcha = False
         try:
             resp = await self.http.get(login_url, retries=1)
+            status_init = getattr(resp, "status", 200)
             body = resp.text() if hasattr(resp, "text") and callable(resp.text) else getattr(resp, "body", "")
             if isinstance(body, bytes):
                 body = body.decode("utf-8", errors="ignore")
+            hdrs_init = getattr(resp, "headers", {}) or {}
+            if status_init >= 400 or is_waf_block_page(str(body), status_init, hdrs_init):
+                return findings
             body_lower = str(body).lower()
 
             has_captcha = any(marker in body_lower for marker in _CAPTCHA_MARKERS)
@@ -132,6 +145,55 @@ class AntiAutomationTester:
                 if n_m:
                     hidden_tokens[n_m.group(1)] = v_m.group(1) if v_m else ""
 
+        def _build_cred_payload(u_val: str, p_val: str) -> dict[str, str]:
+            p = dict(hidden_tokens)
+            p.update({
+                "tfUName": u_val,
+                "tfUPass": p_val,
+                "tbUsername": u_val,
+                "tbPassword": p_val,
+                "username": u_val,
+                "password": p_val,
+                "user": u_val,
+                "pass": p_val,
+                "email": f"{u_val}@example.com",
+                "btnLogin": "Login",
+                "login": "Login",
+                "submit": "Submit",
+            })
+            return p
+
+        def _resp_body_lower(r_obj: Any) -> str:
+            txt = r_obj.text() if hasattr(r_obj, "text") and callable(r_obj.text) else getattr(r_obj, "body", "")
+            if isinstance(txt, bytes):
+                txt = txt.decode("utf-8", errors="ignore")
+            return str(txt or "").lower()
+
+        # Establish guaranteed-invalid baseline before testing default credentials
+        base_status = 0
+        base_body_lower = ""
+        base_cookies: dict[str, Any] = {}
+        base_location = ""
+        try:
+            base_resp = await self.http.post(
+                login_url,
+                data=_build_cred_payload("phantomscan_invalid_user_9x7", "Ph4nt0m_BadPass_987654!"),
+                retries=1,
+            )
+            base_status = getattr(base_resp, "status", 0)
+            base_body_lower = _resp_body_lower(base_resp)
+            base_cookies = dict(getattr(base_resp, "cookies", {}) or {})
+            base_location = str((getattr(base_resp, "headers", {}) or {}).get("location", "")).lower()
+        except Exception:
+            pass
+
+        _FAILURE_MARKERS = (
+            "invalid", "incorrect", "failed", "wrong", "bad credentials",
+            "unauthorized", "access denied", "try again", "locked", "too many",
+            "rate limit", "captcha", "blocked", "forbidden",
+        )
+        _SUCCESS_MARKERS = ("logout", "sign out", "welcome,", "dashboard")
+
         # Test 2: Default & Weak Credentials Audit (safe top standard pairs)
         default_pairs = [
             ("test", "test"),
@@ -142,32 +204,40 @@ class AntiAutomationTester:
         ]
         for u_cand, p_cand in default_pairs:
             try:
-                cred_payload = dict(hidden_tokens)
-                cred_payload.update({
-                    "tfUName": u_cand,
-                    "tfUPass": p_cand,
-                    "tbUsername": u_cand,
-                    "tbPassword": p_cand,
-                    "username": u_cand,
-                    "password": p_cand,
-                    "user": u_cand,
-                    "pass": p_cand,
-                    "email": f"{u_cand}@example.com",
-                    "btnLogin": "Login",
-                    "login": "Login",
-                    "submit": "Submit",
-                })
+                cred_payload = _build_cred_payload(u_cand, p_cand)
                 resp_cred = await self.http.post(login_url, data=cred_payload, retries=1)
-                cred_body = resp_cred.text() if hasattr(resp_cred, "text") and callable(resp_cred.text) else getattr(resp_cred, "body", "")
-                cred_body_lower = str(cred_body).lower()
+                cred_status = getattr(resp_cred, "status", 0)
+                if cred_status >= 400:
+                    continue
+                cred_body_lower = _resp_body_lower(resp_cred)
+                cred_hdrs = getattr(resp_cred, "headers", {}) or {}
+                if is_waf_block_page(cred_body_lower, cred_status, cred_hdrs):
+                    continue
+                if any(fm in cred_body_lower for fm in _FAILURE_MARKERS) and not any(
+                    sm in cred_body_lower and sm not in base_body_lower for sm in _SUCCESS_MARKERS
+                ):
+                    continue
 
-                # Indicators of accepted default credentials
-                cookies = getattr(resp_cred, "cookies", {}) or {}
-                has_auth_cookie = any("auth" in c.lower() or "session" in c.lower() or "token" in c.lower() for c in cookies)
-                has_success_text = any(kw in cred_body_lower for kw in ["logout", "sign out", "welcome,", "my account", "dashboard"])
-                has_redirect = getattr(resp_cred, "status", 0) in (301, 302, 303)
+                # Indicators of accepted default credentials relative to negative baseline
+                cookies = dict(getattr(resp_cred, "cookies", {}) or {})
+                new_auth_cookies = [
+                    c for c in cookies
+                    if c not in base_cookies
+                    and not any(ig in c.lower() for ig in ("csrf", "xsrf", "captcha"))
+                    and any(k in c.lower() for k in ("auth", "session", "token", "jwt"))
+                ]
+                has_new_success_text = any(
+                    sm in cred_body_lower and sm not in base_body_lower for sm in _SUCCESS_MARKERS
+                )
+                cred_location = str(cred_hdrs.get("location", "")).lower()
+                has_meaningful_redirect = bool(
+                    cred_status in (301, 302, 303)
+                    and cred_location
+                    and cred_location != base_location
+                    and not any(bad in cred_location for bad in ("error", "fail", "login", "signin", "captcha", "locked"))
+                )
 
-                if has_auth_cookie or has_success_text or has_redirect:
+                if new_auth_cookies or has_new_success_text or has_meaningful_redirect:
                     findings.append({
                         "id": "AUTH-DEFAULT-CREDENTIALS",
                         "title": f"Default / Weak Credentials Accepted: '{u_cand}'",
@@ -175,10 +245,10 @@ class AntiAutomationTester:
                         "confidence": "high",
                         "category": "authentication",
                         "target": login_url,
-                        "verification_method": "active_confirmation",
+                        "verification_method": "baseline_differential",
                         "evidence": (
                             f"Login endpoint at {login_url} accepted common default credentials: '{u_cand}:{p_cand}'\n"
-                            f"HTTP Status: {getattr(resp_cred, 'status', 0)}\n"
+                            f"HTTP Status: {cred_status} (baseline: {base_status})\n"
                             f"Session cookies set: {list(cookies.keys())}"
                         ),
                         "recommendation": (
@@ -199,6 +269,7 @@ class AntiAutomationTester:
         # Test 3: Rapid login attempts with obviously invalid credentials
         # (safe — tests rate limiting and brute force protection)
         attempt_results: list[dict[str, Any]] = []
+        dynamic_throttled = False
         for i in range(5):
             try:
                 t1 = time.monotonic()
@@ -219,9 +290,16 @@ class AntiAutomationTester:
                     retries=1,
                 )
                 elapsed = time.monotonic() - t1
+                st = getattr(resp, "status", 0)
+                r_body = _resp_body_lower(resp)
+                r_hdrs = getattr(resp, "headers", {}) or {}
+                if st in (429, 404, 405) or st >= 500 or is_waf_block_page(r_body, st, r_hdrs):
+                    dynamic_throttled = True
+                if any(lock_kw in r_body for lock_kw in ("account locked", "too many attempts", "rate limit", "try again later", "throttled", "g-recaptcha", "cf-turnstile")):
+                    dynamic_throttled = True
                 attempt_results.append({
                     "attempt": i + 1,
-                    "status": getattr(resp, "status", 0),
+                    "status": st,
                     "time": round(elapsed, 3),
                 })
             except Exception:
@@ -236,7 +314,7 @@ class AntiAutomationTester:
         statuses = [r["status"] for r in attempt_results if r["status"] > 0]
         times = [r["time"] for r in attempt_results if r["time"] > 0]
 
-        if len(set(statuses)) <= 1 and not has_captcha and len(statuses) >= 4:
+        if not dynamic_throttled and len(set(statuses)) <= 1 and not has_captcha and len(statuses) >= 4:
             # Check for progressive delay (rate limiting via timing)
             has_progressive_delay = False
             if len(times) >= 3:

@@ -87,6 +87,11 @@ def write_csv_report(path: Path, payload: dict[str, Any]) -> None:
         for item in findings:
             if not isinstance(item, dict):
                 continue
+            if item.get("false_positive") or item.get("suppressed"):
+                continue
+            fid = str(item.get("id") or item.get("rule_id") or "")
+            if fid.startswith(("COMPLIANCE-", "AI-NARRATIVE-", "ATTACK-PATH-")):
+                continue
             writer.writerow([
                 target,
                 item.get("title", ""),
@@ -361,7 +366,22 @@ def parse_intel(observations: list[dict]) -> IntelligenceData:
     raw_sans = ssl_val.get("cert_sans") or ssl_val.get("sans") or ssl_val.get("san", [])
     extracted_sans = extract_sans(raw_sans)
 
-    not_after = str(ssl_val.get("not_after") or ssl_val.get("notAfter") or ssl_val.get("valid_until", "") or "")
+    raw_not_after = str(
+        ssl_val.get("not_after")
+        or ssl_val.get("notAfter")
+        or ssl_val.get("cert_not_after")
+        or ssl_val.get("valid_until", "")
+        or ""
+    )
+    not_after = raw_not_after
+    if "(unix:" in raw_not_after.lower():
+        import re as _re
+        m_unix = _re.search(r"unix:\s*(\d+)", raw_not_after, _re.I)
+        if m_unix:
+            try:
+                not_after = datetime.fromtimestamp(int(m_unix.group(1)), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            except Exception:
+                pass
     expiry_days = ssl_val.get("days_remaining") or ssl_val.get("expiry_days", 0)
     if not expiry_days and not_after:
         expiry_days = calculate_cert_expiry_days(not_after)

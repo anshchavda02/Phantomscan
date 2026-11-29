@@ -37,24 +37,29 @@ _ID_PATTERNS = [
 
 # Non-object / UI parameters that should never trigger IDOR probes
 _IGNORED_PARAMS = frozenset({
-    "hl", "gl", "fg", "ictx", "page", "limit", "v", "sig", "cb", "sa",
-    "source", "ved", "bih", "biw", "dpr", "tbm", "tbo", "sclient", "oq",
-    "cp", "gs_lcp", "ei", "sxsrf", "uact", "ved", "d", "ed", "dg", "br",
-    "rs", "ee", "m", "width", "height", "size", "offset", "step", "tab",
+    "hl", "gl", "fg", "ictx", "page", "pagesize", "per_page", "limit", "count",
+    "v", "sig", "cb", "sa", "source", "ved", "bih", "biw", "dpr", "tbm", "tbo",
+    "sclient", "oq", "cp", "gs_lcp", "ei", "sxsrf", "uact", "d", "ed", "dg",
+    "br", "rs", "ee", "m", "width", "height", "size", "offset", "step", "tab",
     "sort", "order", "lang", "locale", "theme", "view", "mode", "version",
+    "p", "pg", "year", "month", "day", "active", "ts", "utm_source", "utm_medium",
+    "utm_campaign", "category_id", "product_id",
 })
 
 _DATA_SIGNALS = frozenset({
     "email", "username", "phone", "address", "balance", "password",
-    "ssn", "credit", "invoice", "user_id", "created_at", "updated_at",
-    "price", "tax_id", "billing", "private_key",
+    "ssn", "credit", "invoice", "user_id",
+    "tax_id", "billing", "private_key", "owner",
 })
 
 # Public content routes that serve open, unauthenticated content by ID
 _PUBLIC_CONTENT_PATHS = frozenset({
     "news", "readnews", "article", "articles", "blog", "blogs",
-    "post", "posts", "catalog", "category", "item", "product",
-    "products", "about", "contact", "faq", "terms", "privacy", "help"
+    "post", "posts", "catalog", "catalogue", "category", "categories",
+    "item", "product", "products", "shop", "store", "listings",
+    "events", "docs", "forum", "gallery", "jobs", "courses",
+    "reviews", "photos", "wp-json", "about", "contact", "faq",
+    "terms", "privacy", "help",
 })
 
 
@@ -164,24 +169,32 @@ class IDORDetector:
         self, target: str, observations: list[dict[str, Any]]
     ) -> list[str]:
         base = target.rstrip("/")
-        urls: set[str] = {f"{base}/"}
+        urls: list[str] = []
+        seen: set[str] = set()
+
+        def add_url(u: str) -> None:
+            full = u if u.startswith("http") else f"{base}{u if u.startswith('/') else '/' + u}"
+            if full not in seen:
+                seen.add(full)
+                urls.append(full)
+
+        add_url(f"{base}/")
         for obs in observations:
             val = obs.get("value", "")
             if isinstance(val, str) and ("http" in val or "/" in val):
-                urls.add(val if val.startswith("http") else f"{base}{val if val.startswith('/') else '/' + val}")
+                add_url(val)
             if isinstance(val, list):
                 for item in val:
                     if isinstance(item, str) and ("http" in item or "/" in item):
-                        urls.add(item if item.startswith("http") else f"{base}{item if item.startswith('/') else '/' + item}")
+                        add_url(item)
                     elif isinstance(item, dict) and "url" in item:
-                        u = str(item["url"])
-                        urls.add(u if u.startswith("http") else f"{base}{u if u.startswith('/') else '/' + u}")
+                        add_url(str(item["url"]))
             if isinstance(val, dict):
                 for v in val.values():
                     if isinstance(v, str) and ("http" in v or "/" in v):
-                        urls.add(v if v.startswith("http") else f"{base}{v if v.startswith('/') else '/' + v}")
+                        add_url(v)
 
-        # Add common REST resource ID probe paths
+        # Add common REST resource ID probe paths AFTER discovered URLs so real targets take precedence
         for probe_path in (
             "/api/users/1",
             "/api/user/1",
@@ -202,9 +215,9 @@ class IDORDetector:
             "/api/BasketItems/1",
             "/rest/order-history/1",
         ):
-            urls.add(f"{base}{probe_path}")
+            add_url(f"{base}{probe_path}")
 
-        return list(urls)
+        return urls
 
     def _find_id_candidates(self, urls: list[str]) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
@@ -268,7 +281,12 @@ class IDORDetector:
                     parsed.params, new_query, parsed.fragment,
                 ))
         elif kind.startswith("path_"):
-            new_path = parsed.path.replace(f"/{original_id}", f"/{test_id}", 1)
+            segments = parsed.path.split("/")
+            for idx in range(len(segments) - 1, -1, -1):
+                if segments[idx] == original_id:
+                    segments[idx] = test_id
+                    break
+            new_path = "/".join(segments)
             return urlunparse((
                 parsed.scheme, parsed.netloc, new_path,
                 parsed.params, parsed.query, parsed.fragment,
@@ -295,11 +313,61 @@ class IDORDetector:
         if not test or len(test) < 20:
             return False
 
+        # Identical baseline and test responses mean ID manipulation had zero effect
+        if baseline == test:
+            return False
+
         lower = test.lower()
         hits = sum(1 for s in _DATA_SIGNALS if s in lower)
 
         if is_json:
-            return hits >= 1 or len(test) > 30
+            import json as _json
+            try:
+                parsed_json = _json.loads(test)
+            except Exception:
+                parsed_json = None
+            try:
+                parsed_base = _json.loads(baseline)
+            except Exception:
+                parsed_base = None
+
+            if isinstance(parsed_json, dict):
+                has_pii_or_record = any(
+                    k in parsed_json
+                    for k in ("email", "user", "users", "order_id", "username", "phone", "address", "account", "profile", "ssn", "dob", "owner")
+                )
+                if any(k in parsed_json for k in ("error", "errors")) and not has_pii_or_record:
+                    return False
+                msg_text = " ".join(
+                    str(parsed_json.get(k, "")).lower()
+                    for k in ("error", "errors", "err", "detail", "message", "msg", "reason", "warning", "status")
+                    if k in parsed_json
+                )
+                if any(
+                    err in msg_text
+                    for err in ("not found", "unauthorized", "forbidden", "invalid", "denied", "does not exist", "no access", "missing", "unknown", "not allowed")
+                ) and not has_pii_or_record:
+                    return False
+
+                # Ignore diffs consisting solely of volatile metadata timestamps/nonces
+                if isinstance(parsed_base, dict):
+                    _meta_keys = {"timestamp", "request_id", "req_id", "nonce", "trace_id", "date", "time", "duration"}
+                    non_meta_diffs = [
+                        k for k in set(parsed_json) | set(parsed_base)
+                        if k.lower() not in _meta_keys and parsed_json.get(k) != parsed_base.get(k)
+                    ]
+                    if not non_meta_diffs:
+                        return False
+            elif isinstance(parsed_json, list) and len(parsed_json) == 0:
+                return False
+
+            if hits >= 1:
+                return True
+            if isinstance(parsed_json, dict) and len(parsed_json) >= 2 and any(
+                k in parsed_json for k in ("email", "user", "users", "order_id", "username", "phone", "address", "account", "profile", "owner")
+            ):
+                return True
+            return False
 
         # Non-HTML / plain text responses (e.g. key-value profile dumps)
         if "<html" not in lower and "<body" not in lower:
@@ -307,20 +375,18 @@ class IDORDetector:
 
         # For explicit object parameters (artist, id, user_id, order_id, etc.) on HTML pages
         if kind in ("param_id", "param_user_id", "param_order", "param_account", "param_artist", "param_cat", "param_pic", "param_aid", "param_doc", "param_invoice", "path_numeric", "path_uuid", "path_objectid"):
-            if baseline != test:
-                diff_lines = [
-                    line[1:].strip().lower()
-                    for line in difflib.unified_diff(
-                        baseline.splitlines(), test.splitlines(), lineterm=""
-                    )
-                    if line.startswith("+") and not line.startswith("+++")
-                ]
-                diff_text = " ".join(diff_lines)
-                diff_hits = sum(1 for s in _DATA_SIGNALS if s in diff_text)
-                if diff_hits >= 1:
-                    return True
-            # Require high confidence data signals if diff is not conclusive
-            return hits >= 4
+            diff_lines = [
+                line[1:].strip().lower()
+                for line in difflib.unified_diff(
+                    baseline.splitlines(), test.splitlines(), lineterm=""
+                )
+                if line.startswith("+") and not line.startswith("+++")
+            ]
+            diff_text = " ".join(diff_lines)
+            diff_hits = sum(1 for s in _DATA_SIGNALS if s in diff_text)
+            if diff_hits >= 1:
+                return True
+            return False
 
         # For generic parameters on HTML pages, require differential data and non-identical response
         if baseline == test:

@@ -128,12 +128,24 @@ async def test_dir_enum_403_reported_as_blocked_info():
     """Verify DirectoryEnumerator reports HTTP 403 as 'info' severity with blocked title."""
     class Mock403Client:
         async def get(self, url: str, **kwargs: Any):
+            if "/admin" in url:
+                return HTTPResult(
+                    url=url,
+                    status=403,
+                    headers={"content-type": "text/html"},
+                    cookies={},
+                    body=b"Access Denied",
+                    raw_set_cookies=[],
+                    redirect_chain=[],
+                    response_time_ms=30,
+                    content_type="text/html",
+                )
             return HTTPResult(
                 url=url,
-                status=403,
+                status=404,
                 headers={"content-type": "text/html"},
                 cookies={},
-                body=b"Access Denied",
+                body=b"Not Found",
                 raw_set_cookies=[],
                 redirect_chain=[],
                 response_time_ms=30,

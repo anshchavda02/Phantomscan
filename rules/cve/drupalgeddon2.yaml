@@ -26,3 +26,15 @@ requests:
         words:
           - "drupalgeddon2_cve_2018_7600_check"
         part: body
+      - type: regex
+        part: header
+        regex:
+          - "(?i)content-type:.*application/json"
+      - type: word
+        negative: true
+        words:
+          - "<!DOCTYPE"
+          - "<html"
+          - "user_register_form"
+        condition: or
+        part: body

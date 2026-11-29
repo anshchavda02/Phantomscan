@@ -32,7 +32,7 @@ TAKEOVER_FINGERPRINTS: dict[str, dict[str, str]] = {
     },
     "s3.amazonaws.com": {
         "cname_pattern": r".*\.s3.*\.amazonaws\.com$",
-        "response_signature": "NoSuchBucket",
+        "response_signature": "<Code>NoSuchBucket</Code>",
         "service": "AWS S3",
     },
     "azurewebsites.net": {
@@ -42,7 +42,7 @@ TAKEOVER_FINGERPRINTS: dict[str, dict[str, str]] = {
     },
     "cloudfront.net": {
         "cname_pattern": r".*\.cloudfront\.net$",
-        "response_signature": "ERROR: The request could not be satisfied",
+        "response_signature": "Bad request.\nWe can't connect to the server for this app or website at this time",
         "service": "AWS CloudFront",
     },
     "ghost.io": {
@@ -60,20 +60,10 @@ TAKEOVER_FINGERPRINTS: dict[str, dict[str, str]] = {
         "response_signature": "Help Center Closed",
         "service": "Zendesk",
     },
-    "shopify.com": {
-        "cname_pattern": r".*\.myshopify\.com$",
-        "response_signature": "Sorry, this shop is currently unavailable",
-        "service": "Shopify",
-    },
     "fastly.net": {
         "cname_pattern": r".*\.fastly\.net$",
         "response_signature": "Fastly error: unknown domain",
         "service": "Fastly",
-    },
-    "unbouncepages.com": {
-        "cname_pattern": r".*\.unbouncepages\.com$",
-        "response_signature": "The requested URL was not found on this server",
-        "service": "Unbounce",
     },
     "surge.sh": {
         "cname_pattern": r".*\.surge\.sh$",
@@ -87,7 +77,7 @@ TAKEOVER_FINGERPRINTS: dict[str, dict[str, str]] = {
     },
     "pantheonsite.io": {
         "cname_pattern": r".*\.pantheonsite\.io$",
-        "response_signature": "The gods are wise",
+        "response_signature": "404 error unknown site!",
         "service": "Pantheon",
     },
     "helpjuice.com": {
@@ -102,18 +92,8 @@ TAKEOVER_FINGERPRINTS: dict[str, dict[str, str]] = {
     },
     "netlify.app": {
         "cname_pattern": r".*\.netlify\.app$",
-        "response_signature": "Not Found - Request ID",
+        "response_signature": "Not Found - Request ID:",
         "service": "Netlify",
-    },
-    "render.com": {
-        "cname_pattern": r".*\.onrender\.com$",
-        "response_signature": "Not Found",
-        "service": "Render",
-    },
-    "fly.dev": {
-        "cname_pattern": r".*\.fly\.dev$",
-        "response_signature": "404 Not Found",
-        "service": "Fly.io",
     },
     "vercel.app": {
         "cname_pattern": r".*\.vercel\.app$",
@@ -172,11 +152,24 @@ class SubdomainTakeoverDetector:
                         continue
 
                     # CNAME points to a known service — verify the resource is unclaimed
+                    # Try HTTPS first, falling back to HTTP if TLS handshake/connection fails
                     try:
-                        resp = await self.http.request(
-                            "GET", f"https://{subdomain}",
-                            timeout=5,
-                        )
+                        resp = None
+                        for scheme in ("https", "http"):
+                            try:
+                                resp = await self.http.request(
+                                    "GET", f"{scheme}://{subdomain}",
+                                    timeout=5,
+                                    allow_redirects=False,
+                                )
+                                break
+                            except Exception:
+                                continue
+                        if resp is None:
+                            continue
+                        status = resp.get("status", 0) if isinstance(resp, dict) else getattr(resp, "status", 0)
+                        if status not in (403, 404, 410, 500, 502, 503):
+                            continue
                         body = resp.get("body", "") if isinstance(resp, dict) else (resp.text() if hasattr(resp, "text") and callable(resp.text) else getattr(resp, "body", ""))
                         if isinstance(body, bytes):
                             body = body.decode("utf-8", errors="ignore")

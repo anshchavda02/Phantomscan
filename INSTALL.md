@@ -101,7 +101,7 @@ phantomscan --target example.com --profile full --debug
 ## Multi-Engine Architecture & Tooling
 
 PhantomScan operates with a hybrid polyglot architecture:
-- **Python (Core & Modules)**: Runs the scanner orchestrator, 35+ vulnerability modules, pattern analysis, and HTML report generator.
+- **Python (Core & Modules)**: Runs the scanner orchestrator, 45 vulnerability modules, pattern analysis, and HTML report generator.
 - **Go Engine (`engines/go`)**: High-speed, concurrent TCP port scanner (`bin/phantomscan-go`).
 - **Rust Engine (`engines/rust`)**: Low-level TLS/SSL cryptographic inspector (`phantomscan-rust`).
 - **Node Engine (`engines/node`)**: Headless browser engine with Playwright & Chromium for SPA / DOM inspection and visual screenshot capture.
@@ -123,7 +123,7 @@ phantomscan --target example.com --profile quick
 # Full Deep Security Scan
 phantomscan --target example.com --profile full
 
-# Run all 35 Advanced Modules (including Vibe App Security Suite)
+# Run all 45 Advanced Modules (including Vibe App Security Suite)
 phantomscan --target example.com --advanced
 ```
 

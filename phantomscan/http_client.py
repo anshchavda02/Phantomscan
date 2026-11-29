@@ -220,6 +220,8 @@ class RobustHTTPClient:
         config: Any | None = None,
         max_requests_per_second: int = 50,
         max_response_size_mb: int = 10,
+        default_headers: dict[str, str] | None = None,
+        default_cookies: dict[str, str] | None = None,
     ) -> None:
         if config is not None:
             max_requests_per_second = getattr(config, "max_requests_per_second", max_requests_per_second)
@@ -237,21 +239,37 @@ class RobustHTTPClient:
         )
         self._connector: aiohttp.TCPConnector | None = None
         self.scope_policy = scope_policy
-        self._rate_limiter = asyncio.Semaphore(max_requests_per_second)
+        self._rate_limiter = asyncio.Semaphore(max(1, int(max_requests_per_second)))
         self._request_count = 0
-        self._response_size_limit = max_response_size_mb * 1024 * 1024
+        self._response_size_limit = max(1, int(max_response_size_mb)) * 1024 * 1024
+        self._auth_headers: dict[str, str] = dict(default_headers or {})
+        self._auth_cookies: dict[str, str] = dict(default_cookies or {})
+
+    def set_auth_context(
+        self,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+    ) -> None:
+        """Configure default authentication headers and cookies injected into requests."""
+        if headers is not None:
+            self._auth_headers = {str(k): str(v) for k, v in headers.items() if v}
+        if cookies is not None:
+            self._auth_cookies = {str(k): str(v) for k, v in cookies.items() if v}
 
     async def start(self) -> None:
         """Create the underlying aiohttp session and connector."""
-        self._connector = aiohttp.TCPConnector(
-            limit=100,
-            limit_per_host=30,
-            ttl_dns_cache=300,
-            ssl=False,
-            force_close=False,
-            enable_cleanup_closed=True,
-            resolver=aiohttp.ThreadedResolver(),
-        )
+        connector_kwargs: dict[str, Any] = {
+            "limit": 100,
+            "limit_per_host": 30,
+            "ttl_dns_cache": 300,
+            "ssl": False,
+            "force_close": False,
+            "resolver": aiohttp.ThreadedResolver(),
+        }
+        try:
+            self._connector = aiohttp.TCPConnector(happy_eyeballs_delay=0.25, **connector_kwargs)
+        except TypeError:
+            self._connector = aiohttp.TCPConnector(**connector_kwargs)
         self.session = aiohttp.ClientSession(
             connector=self._connector,
             headers=self._DEFAULT_HEADERS,
@@ -333,69 +351,76 @@ class RobustHTTPClient:
         # Central scope verification before sending traffic (SEC-S01, SEC-S02)
         self._check_scope(url)
 
-        # Rate limiting and count
-        async with self._rate_limiter:
-            self._request_count += 1
-
         if isinstance(timeout, (int, float)):
             effective_timeout = aiohttp.ClientTimeout(total=float(timeout))
         else:
             effective_timeout = timeout or self._timeout
 
-        # Normalize extra_headers if passed by callers
-        if "extra_headers" in kwargs:
-            extra = kwargs.pop("extra_headers")
-            if isinstance(extra, dict):
-                headers = dict(kwargs.get("headers") or {})
-                headers.update(extra)
-                kwargs["headers"] = headers
+        # Normalize extra_headers if passed by callers and merge default auth context
+        caller_extra = kwargs.pop("extra_headers", None)
+        merged_headers: dict[str, str] = dict(self._auth_headers)
+        if isinstance(kwargs.get("headers"), dict):
+            merged_headers.update(kwargs["headers"])
+        if isinstance(caller_extra, dict):
+            merged_headers.update(caller_extra)
+        if merged_headers:
+            kwargs["headers"] = merged_headers
+
+        if self._auth_cookies:
+            merged_cookies: dict[str, str] = dict(self._auth_cookies)
+            if isinstance(kwargs.get("cookies"), dict):
+                merged_cookies.update(kwargs["cookies"])
+            kwargs["cookies"] = merged_cookies
 
         req_proxy = kwargs.pop("proxy", self.proxy)
+        max_attempts = max(1, int(retries))
         last_exc: Exception = RuntimeError("no attempts were made")
 
-        for attempt in range(retries):
+        for attempt in range(max_attempts):
             try:
-                t0 = time.perf_counter()
-                async with self.session.request(
-                    method,
-                    url,
-                    timeout=effective_timeout,
-                    allow_redirects=allow_redirects,
-                    max_redirects=10,
-                    ssl=False,
-                    proxy=req_proxy,
-                    **kwargs,
-                ) as response:
-                    # Validate redirect hops against scope policy (SEC-S03)
-                    self._check_redirect_scope(response)
+                async with self._rate_limiter:
+                    self._request_count += 1
+                    t0 = time.perf_counter()
+                    async with self.session.request(
+                        method,
+                        url,
+                        timeout=effective_timeout,
+                        allow_redirects=allow_redirects,
+                        max_redirects=10,
+                        ssl=False,
+                        proxy=req_proxy,
+                        **kwargs,
+                    ) as response:
+                        # Validate redirect hops against scope policy (SEC-S03)
+                        self._check_redirect_scope(response)
 
-                    body = await self._read_limited(response)
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    raw_set_cookies = response.headers.getall("Set-Cookie", [])
-                    return HTTPResult(
-                        url=str(response.url),
-                        status=response.status,
-                        headers={k.lower(): v for k, v in response.headers.items()},
-                        cookies={k: v.value for k, v in response.cookies.items()},
-                        body=body[:1_000_000],
-                        raw_set_cookies=raw_set_cookies,
-                        redirect_chain=[str(r.url) for r in response.history],
-                        response_time_ms=elapsed_ms,
-                        content_type=response.content_type or "",
-                        duration_ms=float(elapsed_ms),
-                        request_count=self._request_count,
-                    )
+                        body = await self._read_limited(response)
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        raw_set_cookies = response.headers.getall("Set-Cookie", [])
+                        return HTTPResult(
+                            url=str(response.url),
+                            status=response.status,
+                            headers={k.lower(): v for k, v in response.headers.items()},
+                            cookies={k: v.value for k, v in response.cookies.items()},
+                            body=body[: self._response_size_limit],
+                            raw_set_cookies=raw_set_cookies,
+                            redirect_chain=[str(r.url) for r in response.history],
+                            response_time_ms=elapsed_ms,
+                            content_type=response.content_type or "",
+                            duration_ms=float(elapsed_ms),
+                            request_count=self._request_count,
+                        )
             except ScopeViolationError:
                 raise
             except asyncio.TimeoutError as exc:
                 last_exc = exc
-                logger.warning("Timeout on %s %s (attempt %d/%d)", method, url, attempt + 1, retries)
+                logger.warning("Timeout on %s %s (attempt %d/%d)", method, url, attempt + 1, max_attempts)
             except aiohttp.ClientError as exc:
                 last_exc = exc
                 logger.warning("HTTP error on %s %s: %s", method, url, exc)
 
-            if attempt < retries - 1:
-                await asyncio.sleep(2**attempt)
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(min(8.0, (2 ** attempt) * 0.5))
 
         raise last_exc
 
@@ -429,10 +454,10 @@ class RobustHTTPClient:
         clean_host = clean_host.rstrip("/")
 
         last_exc: Exception = ScanError(f"Cannot reach {clean_host}")
-        # Fast 3.0s connect for HTTPS so closed/hanging port 443 falls back quickly to HTTP
+        # Allow enough connect/handshake headroom for TLS CDNs before falling back to cleartext HTTP
         for scheme in ("https", "http"):
-            conn_timeout = 3.0 if scheme == "https" else 10.0
-            total_timeout = 6.0 if scheme == "https" else 20.0
+            conn_timeout = 5.0 if scheme == "https" else 10.0
+            total_timeout = 12.0 if scheme == "https" else 20.0
             cur_timeout = timeout or aiohttp.ClientTimeout(total=total_timeout, connect=conn_timeout, sock_read=15.0)
             try:
                 return await self.get(
@@ -476,18 +501,37 @@ class RobustHTTPClient:
         raw = payload.encode("utf-8") if isinstance(payload, str) else payload
 
         def _blocking() -> tuple[bytes, float]:
+            import re as _re
             import socket as _socket
             t0 = time.perf_counter()
+            chunks: list[bytes] = []
+            buf = b""
             with _socket.create_connection((host, port), timeout=timeout) as sock:
                 sock.sendall(raw)
                 sock.settimeout(timeout)
-                chunks: list[bytes] = []
                 try:
-                    while True:
+                    while len(buf) < 256_000:
                         chunk = sock.recv(4096)
                         if not chunk:
                             break
                         chunks.append(chunk)
+                        buf += chunk
+                        hdr_end = buf.find(b"\r\n\r\n")
+                        if hdr_end != -1:
+                            hdr_raw = buf[:hdr_end].decode("latin-1", errors="ignore")
+                            body_part = buf[hdr_end + 4:]
+                            status_line = hdr_raw.split("\r\n", 1)[0]
+                            m_st = _re.match(r"HTTP/\S+\s+(\d{3})", status_line)
+                            st_code = int(m_st.group(1)) if m_st else 0
+                            if st_code in (204, 304):
+                                break
+                            m_cl = _re.search(r"(?im)^content-length:\s*(\d+)", hdr_raw)
+                            if m_cl and len(body_part) >= int(m_cl.group(1)):
+                                break
+                            if _re.search(r"(?im)^transfer-encoding:\s*chunked", hdr_raw) and (
+                                body_part.endswith(b"\r\n0\r\n\r\n") or body_part == b"0\r\n\r\n"
+                            ):
+                                break
                 except (_socket.timeout, TimeoutError):
                     pass
             elapsed = time.perf_counter() - t0
@@ -497,9 +541,23 @@ class RobustHTTPClient:
         elapsed_ms = int(elapsed * 1000)
         text = response_bytes.decode("utf-8", errors="ignore")
 
-        # Parse a rudimentary status code from the raw HTTP response
+        # Parse status and headers from the raw HTTP response
         status = 0
-        if text.startswith("HTTP/"):
+        resp_headers: dict[str, str] = {}
+        resp_body = response_bytes
+        if "\r\n\r\n" in text:
+            head_txt, _ = text.split("\r\n\r\n", 1)
+            head_lines = head_txt.split("\r\n")
+            if head_lines and head_lines[0].startswith("HTTP/"):
+                parts = head_lines[0].split(" ", 2)
+                if len(parts) >= 2 and parts[1].isdigit():
+                    status = int(parts[1])
+            for hline in head_lines[1:]:
+                if ":" in hline:
+                    hk, hv = hline.split(":", 1)
+                    resp_headers[hk.strip().lower()] = hv.strip()
+            _, resp_body = response_bytes.split(b"\r\n\r\n", 1)
+        elif text.startswith("HTTP/"):
             parts = text.split(" ", 2)
             if len(parts) >= 2 and parts[1].isdigit():
                 status = int(parts[1])
@@ -507,13 +565,13 @@ class RobustHTTPClient:
         return HTTPResult(
             url=f"raw://{host}:{port}",
             status=status,
-            headers={},
+            headers=resp_headers,
             cookies={},
-            body=response_bytes[:100_000],
+            body=resp_body[:100_000],
             raw_set_cookies=[],
             redirect_chain=[],
             response_time_ms=elapsed_ms,
-            content_type="",
+            content_type=resp_headers.get("content-type", ""),
         )
 
 

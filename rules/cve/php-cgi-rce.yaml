@@ -28,3 +28,8 @@ requests:
         words:
           - "php_cgi_cve_2024_4577_confirmed"
         part: body
+      - type: word
+        negative: true
+        words:
+          - "<?php echo 'php_cgi_cve_2024_4577_confirmed'"
+        part: body

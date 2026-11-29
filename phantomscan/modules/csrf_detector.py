@@ -26,7 +26,19 @@ _CSRF_FIELD_PATTERNS = [
     r"nonce",
     r"_token",
     r"form_token",
+    r"g-recaptcha-response",
+    r"h-captcha-response",
+    r"cf-turnstile-response",
 ]
+
+_SAML_OIDC_RELAY_FIELDS = frozenset({
+    "samlrequest", "samlresponse", "relaystate", "wresult", "wctx", "id_token", "code",
+})
+
+_PUBLIC_NON_AUTH_PATHS = (
+    "/newsletter", "/subscribe", "/unsubscribe", "/waitlist",
+    "/cookie", "/consent", "/survey",
+)
 
 # Sensitive / State-changing action keywords
 _STATE_CHANGING_KEYWORDS = [
@@ -77,14 +89,32 @@ class CSRFDetector:
 
             parsed = urlparse(action)
             action_path = parsed.path.lower()
+            base_host = (urlparse(target).hostname or "").lower()
+            action_host = (parsed.hostname or "").lower()
 
-            # Ignore pure search queries (non-state-changing query interfaces)
+            # Skip known external third-party SaaS/IdP/payment form hosts (e.g. Stripe, HubSpot, OAuth IdPs)
+            _EXTERNAL_SAAS_HOSTS = (
+                "stripe.com", "hubspot.com", "hsforms.com", "mailchimp.com",
+                "list-manage.com", "typeform.com", "google.com", "microsoftonline.com",
+                "okta.com", "auth0.com", "paypal.com", "zendesk.com", "intercom.io",
+                "marketo.com", "pardot.com", "salesforce.com", "qualtrics.com",
+            )
+            if action_host and any(action_host == h or action_host.endswith(f".{h}") for h in _EXTERNAL_SAAS_HOSTS):
+                continue
+
+            # Ignore pure search / query interfaces
             _SEARCH_FIELD_PATTERNS = [
-                r"^(q|k|s|query|search|keywords?|search_?terms?|field[-_]?keywords?|find)$",
+                r"^(q|k|s|query|search|keywords?|search_?terms?|field[-_]?keywords?|find|sort|page|limit|filter|type|date|from|to|location)$",
+            ]
+            # Exclude submit/button/reset/image controls when determining actionable fields
+            non_button_fields = [
+                fld for fld in fields
+                if (fld.get("type", "text") if isinstance(fld, dict) else getattr(fld, "field_type", "text")).lower()
+                not in ("submit", "button", "reset", "image")
             ]
             field_names_preview = [
                 fld.get("name", "") if isinstance(fld, dict) else getattr(fld, "name", "")
-                for fld in fields
+                for fld in non_button_fields
             ]
             field_names_clean = [f for f in field_names_preview if f]
             if field_names_clean and all(
@@ -92,6 +122,19 @@ class CSRFDetector:
                 for f in field_names_clean
             ):
                 continue
+
+            # Skip SAML / OIDC hidden protocol relay forms
+            if field_names_clean and all(f.lower() in _SAML_OIDC_RELAY_FIELDS for f in field_names_clean):
+                continue
+
+            # Skip public newsletter / consent / survey forms lacking sensitive auth/state fields
+            if action_path and any(pub in action_path for pub in _PUBLIC_NON_AUTH_PATHS):
+                has_sensitive = any(
+                    re.search(r"pass(word)?|account|profile|order|payment|admin|delete|transfer|update", f.lower())
+                    for f in field_names_clean
+                )
+                if not has_sensitive:
+                    continue
 
             # Ignore product search / filter / catalog / driver download forms
             # These forms query or filter products but do NOT modify server-side state.
@@ -105,6 +148,7 @@ class CSRFDetector:
                 r"language", r"download\s*type", r"driver\s*type",
                 r"category", r"version", r"platform", r"model",
                 r"series", r"family", r"autocomplete",
+                r"^(q|query|search|sort|page|limit|filter|type|date|from|to|location)$",
             ]
             if action_path and any(
                 re.search(pat, action_path) for pat in _NON_STATE_CHANGING_ACTION_PATTERNS

@@ -144,6 +144,14 @@ class MobileAPIExtractor:
                 resp = await self.http.get(endpoint, retries=1)
                 status = getattr(resp, "status", 0)
                 if status == 200:
+                    body = resp.text() if hasattr(resp, "text") and callable(resp.text) else str(getattr(resp, "body", ""))
+                    headers = getattr(resp, "headers", {}) or {}
+                    ct = ""
+                    if isinstance(headers, dict):
+                        ct = headers.get("content-type", headers.get("Content-Type", "")).lower()
+                    body_stripped = body.strip()
+                    if not body_stripped or "text/html" in ct or body_stripped[:100].lstrip().lower().startswith(("<!doctype", "<html")):
+                        continue
                     findings.append({
                         "id": "MOBILE-API-UNAUTHENTICATED",
                         "title": "Mobile API Accessible Without App Context",

@@ -20,10 +20,10 @@ requests:
 
       - type: word
         words:
-          - "DB_PASSWORD"
-          - "APP_SECRET"
-          - "AWS_ACCESS_KEY"
-          - "API_KEY"
+          - "DB_PASSWORD="
+          - "APP_SECRET="
+          - "AWS_ACCESS_KEY="
+          - "API_KEY="
         condition: or
         part: body
 

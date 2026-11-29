@@ -19,13 +19,13 @@ requests:
         status: [200]
       - type: word
         words:
-          - "DB_PASSWORD"
-          - "APP_SECRET"
-          - "AWS_ACCESS_KEY"
-          - "API_KEY"
-          - "DATABASE_URL"
-          - "SECRET_KEY"
-          - "DB_HOST"
+          - "DB_PASSWORD="
+          - "APP_SECRET="
+          - "AWS_ACCESS_KEY="
+          - "API_KEY="
+          - "DATABASE_URL="
+          - "SECRET_KEY="
+          - "DB_HOST="
         condition: or
         part: body
       - type: word

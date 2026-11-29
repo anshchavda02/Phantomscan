@@ -99,8 +99,11 @@ def _is_comment_context(content: str, match_start: int) -> bool:
     if any(m in preceding_line for m in comment_markers):
         return True
 
-    # Check for unclosed block comment preceding match_start
+    # Check for unclosed block comment or HTML comment preceding match_start
     preceding_all = content[:match_start]
+    last_html_start = preceding_all.rfind("<!--")
+    if last_html_start != -1 and preceding_all.rfind("-->", last_html_start + 4) == -1:
+        return True
     last_block_start = max(preceding_all.rfind("/*"), preceding_all.rfind('"""'), preceding_all.rfind("'''"))
     if last_block_start != -1:
         block_type = preceding_all[last_block_start:last_block_start + 2]
@@ -215,8 +218,10 @@ class SecretPatternEngine:
                     match = next((m for m in match if m), "")
                 if not match or _is_placeholder(match):
                     continue
+                if any(ws in match for ws in ("\n", "\r")) and "PRIVATE KEY" not in pattern_def.get("id", "").upper():
+                    continue
                 # Shannon entropy check for generic patterns (skip short fixed-prefix keys)
-                if pattern_def.get("category") == "GENERIC" and _shannon_entropy(match) < 3.0:
+                if pattern_def.get("category") == "GENERIC" and _shannon_entropy(match) < 3.2:
                     continue
                 # Context check — downgrade if inside a comment
                 match_pos = content.find(match)
@@ -478,7 +483,7 @@ class AISecretScanner:
                     "enforced on every table."
                 )
 
-                # Check if JWT is a service_role key
+                # Check if JWT is a service_role key vs intentional public anon key
                 if "JWT" in key_name or "anon" in key_name.lower():
                     if self._check_jwt_role(match):
                         actual_severity = "critical"
@@ -494,6 +499,8 @@ class AISecretScanner:
                             "key can read, modify, or delete ANY data in the database, "
                             "and manage users. This is a complete database compromise."
                         )
+                    else:
+                        actual_severity = "info"
 
                 # Handle new sb_secret_ format
                 if "sb_secret_" in key_name.lower():
@@ -1001,19 +1008,30 @@ class SupabaseAuditorV2:
             resp = await self.http.request(
                 "PATCH", f"{rest_url}{table}?limit=0",
                 headers=write_headers, json={"__phantomscan_noop__": True})
-            if resp.status in (200, 204):
-                return CRUDTestResult(True, f"UPDATE accepted (HTTP {resp.status})")
+            if resp.status == 200:
+                try:
+                    rows = json.loads(resp.body)
+                    if isinstance(rows, list) and len(rows) > 0:
+                        return CRUDTestResult(True, f"UPDATE modified {len(rows)} row(s) (HTTP {resp.status})")
+                except Exception:
+                    pass
         except Exception:
             pass
         return CRUDTestResult(False)
 
     async def _test_delete(self, rest_url: str, headers: dict, table: str) -> CRUDTestResult:
         try:
+            del_headers = {**headers, "Prefer": "return=representation"}
             resp = await self.http.delete(
                 f"{rest_url}{table}?__phantomscan_nonexistent__=eq.NEVER_MATCH",
-                headers=headers, retries=1)
-            if resp.status in (200, 204):
-                return CRUDTestResult(True, f"DELETE accepted (HTTP {resp.status})")
+                headers=del_headers, retries=1)
+            if resp.status == 200:
+                try:
+                    rows = json.loads(resp.body)
+                    if isinstance(rows, list) and len(rows) > 0:
+                        return CRUDTestResult(True, f"DELETE modified {len(rows)} row(s) (HTTP {resp.status})")
+                except Exception:
+                    pass
         except Exception:
             pass
         return CRUDTestResult(False)
@@ -1134,10 +1152,16 @@ class FirebaseAuditorV2:
         url = url.rstrip("/")
         try:
             read_resp = await self.http.get(f"{url}/.json", retries=1)
-            result.readable = (
-                read_resp.status == 200 and
-                read_resp.body not in (b"null", b"{}"))
-            result.evidence = f"GET {url}/.json → HTTP {read_resp.status}"
+            if read_resp.status == 200:
+                body_str = read_resp.text().strip()
+                if body_str and not body_str.lower().startswith(("<!doctype", "<html")):
+                    try:
+                        parsed = json.loads(body_str)
+                        if parsed not in (None, {}, []):
+                            result.readable = True
+                            result.evidence = f"GET {url}/.json → HTTP {read_resp.status}"
+                    except Exception:
+                        pass
 
             # Safe write test with cleanup
             test_key = f"__phantomscan_test_{uuid.uuid4().hex[:8]}"
@@ -1164,10 +1188,15 @@ class FirebaseAuditorV2:
         try:
             resp = await self.http.get(url, retries=1)
             if resp.status == 200:
-                body = resp.text()
-                if '"documents"' in body:
-                    result.readable = True
-                    result.evidence = f"GET {url} → HTTP 200 with documents"
+                body = resp.text().strip()
+                if not body.lower().startswith(("<!doctype", "<html")):
+                    try:
+                        data = json.loads(body)
+                        if isinstance(data, dict) and isinstance(data.get("documents"), list) and len(data["documents"]) > 0:
+                            result.readable = True
+                            result.evidence = f"GET {url} → HTTP 200 with {len(data['documents'])} document(s)"
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug("Firestore test error: %s", e)
         return result
@@ -1178,10 +1207,19 @@ class FirebaseAuditorV2:
         try:
             resp = await self.http.get(url, retries=1)
             if resp.status == 200:
-                body = resp.text()
-                if '"items"' in body or '"prefixes"' in body:
-                    result.public_list = True
-                    result.evidence = f"GET {url} → HTTP 200 (files listable)"
+                body = resp.text().strip()
+                if not body.lower().startswith(("<!doctype", "<html")):
+                    try:
+                        data = json.loads(body)
+                        has_items = isinstance(data, dict) and (
+                            (isinstance(data.get("items"), list) and len(data["items"]) > 0)
+                            or (isinstance(data.get("prefixes"), list) and len(data["prefixes"]) > 0)
+                        )
+                        if has_items:
+                            result.public_list = True
+                            result.evidence = f"GET {url} → HTTP 200 (files listable)"
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug("Storage test error: %s", e)
         return result
@@ -1192,30 +1230,37 @@ class FirebaseAuditorV2:
         url = project_url.rstrip("/") + "/.json"
         try:
             resp = await self.http.get(url, retries=1)
-            if resp.status == 200 and resp.body not in (b"null", b"{}"):
-                size_kb = len(resp.body) / 1024
-                findings.append({
-                    "id": "AI-FIREBASE-NO-AUTH",
-                    "title": "Firebase Realtime Database Publicly Readable (No Auth)",
-                    "severity": "critical",
-                    "confidence": "high",
-                    "category": MODULE_GROUP,
-                    "target": url,
-                    "evidence": (
-                        f"GET {url}\n"
-                        f"Response size: {size_kb:.1f} KB\n"
-                        f"Preview: {resp.body[:300]!r}\n"
-                        "The entire Firebase Realtime Database is readable "
-                        "without any authentication."
-                    ),
-                    "recommendation": (
-                        'Set Firebase security rules to require auth: '
-                        '{"rules": {".read": "auth != null", '
-                        '".write": "auth != null"}} and add granular '
-                        "per-path rules based on ownership."
-                    ),
-                    "references": ["CWE-284"],
-                })
+            if resp.status == 200:
+                body_str = resp.text().strip()
+                if body_str and not body_str.lower().startswith(("<!doctype", "<html")):
+                    try:
+                        parsed = json.loads(body_str)
+                    except Exception:
+                        parsed = None
+                    if parsed not in (None, {}, []):
+                        size_kb = len(resp.body) / 1024
+                        findings.append({
+                            "id": "AI-FIREBASE-NO-AUTH",
+                            "title": "Firebase Realtime Database Publicly Readable (No Auth)",
+                            "severity": "critical",
+                            "confidence": "high",
+                            "category": MODULE_GROUP,
+                            "target": url,
+                            "evidence": (
+                                f"GET {url}\n"
+                                f"Response size: {size_kb:.1f} KB\n"
+                                f"Preview: {resp.body[:300]!r}\n"
+                                "The entire Firebase Realtime Database is readable "
+                                "without any authentication."
+                            ),
+                            "recommendation": (
+                                'Set Firebase security rules to require auth: '
+                                '{"rules": {".read": "auth != null", '
+                                '".write": "auth != null"}} and add granular '
+                                "per-path rules based on ownership."
+                            ),
+                            "references": ["CWE-284"],
+                        })
         except Exception as exc:
             logger.debug("Firebase audit error: %s", exc)
         return findings
@@ -1239,19 +1284,29 @@ class AlternativeBackendAuditor:
                 json={"path": "_system/listFunctions", "args": {}},
                 retries=1)
             if response.status == 200:
-                findings.append({
-                    "id": "AI-CONVEX-INTROSPECTION",
-                    "title": "Convex Function Introspection Accessible",
-                    "severity": "medium",
-                    "confidence": "medium",
-                    "category": MODULE_GROUP,
-                    "target": deploy_url,
-                    "evidence": f"POST {deploy_url}/api/query succeeded",
-                    "recommendation": (
-                        "Restrict system function introspection or require auth."
-                    ),
-                    "references": ["CWE-200"],
-                })
+                body_text = response.text().strip()
+                headers = getattr(response, "headers", {}) or {}
+                ct = headers.get("content-type", headers.get("Content-Type", "")).lower() if isinstance(headers, dict) else ""
+                if "text/html" in ct or body_text.lower().startswith(("<!doctype", "<html")):
+                    return findings
+                try:
+                    data = json.loads(body_text)
+                except Exception:
+                    return findings
+                if isinstance(data, dict) and ("value" in data or "functions" in data or data.get("status") == "success"):
+                    findings.append({
+                        "id": "AI-CONVEX-INTROSPECTION",
+                        "title": "Convex Function Introspection Accessible",
+                        "severity": "medium",
+                        "confidence": "medium",
+                        "category": MODULE_GROUP,
+                        "target": deploy_url,
+                        "evidence": f"POST {deploy_url}/api/query succeeded",
+                        "recommendation": (
+                            "Restrict system function introspection or require auth."
+                        ),
+                        "references": ["CWE-200"],
+                    })
         except Exception as e:
             logger.debug("Convex check error: %s", e)
         return findings
@@ -1382,11 +1437,16 @@ class ORMMisconfigDetector:
         if not project_path:
             return findings
 
+        _skip_parts = {"node_modules", ".next", "dist", "build", "__tests__", "coverage", ".git"}
         for ts_file in Path(project_path).rglob("*.ts"):
+            if any(part in _skip_parts for part in ts_file.parts) or ts_file.name.endswith((".test.ts", ".spec.ts", ".d.ts")):
+                continue
             try:
                 content = ts_file.read_text(errors="ignore")
-                if (re.search(r'sql`[^`]*\$\{[^}]*req\.', content) or
-                        re.search(r'sql`[^`]*\+\s*\w+', content)):
+                if (
+                    re.search(r'sql`[^`]*\$\{[^}]*(?:req\.|request\.|input\.|params\.|query\.|body\.)', content)
+                    or re.search(r'sql`[^`]*\$\{[^}]*\}`\s*\+|\+\s*(?:req\.|request\.|input\.|params\.|query\.|body\.)', content)
+                ):
                     findings.append({
                         "id": "AI-DRIZZLE-SQL-INJECTION",
                         "title": "Drizzle Raw SQL Template Injection Risk",
@@ -1474,8 +1534,27 @@ class TRPCProber:
         try:
             response = await self.http.get(url, retries=1)
             if response.status == 200:
-                body = response.text()
-                if '"result"' in body and '"data"' in body:
+                body = response.text().strip()
+                headers = getattr(response, "headers", {}) or {}
+                ct = headers.get("content-type", headers.get("Content-Type", "")).lower() if isinstance(headers, dict) else ""
+                if "text/html" in ct or body.lower().startswith(("<!doctype", "<html")):
+                    return None
+                try:
+                    parsed = json.loads(body)
+                except Exception:
+                    return None
+                has_trpc_data = (
+                    isinstance(parsed, dict)
+                    and isinstance(parsed.get("result"), dict)
+                    and "data" in parsed["result"]
+                ) or (
+                    isinstance(parsed, list)
+                    and len(parsed) > 0
+                    and isinstance(parsed[0], dict)
+                    and isinstance(parsed[0].get("result"), dict)
+                    and "data" in parsed[0]["result"]
+                )
+                if has_trpc_data:
                     return {
                         "id": "AI-TRPC-UNAUTH-PROC",
                         "title": (
@@ -1815,9 +1894,24 @@ class ServerlessAbuseDetector:
             body_text = resp.text()
             if len(body_text) <= 20:
                 return None
-            if not any(sig in body_text.lower()
-                       for sig in self._AI_RESPONSE_SIGNALS):
+            headers = getattr(resp, "headers", {}) or {}
+            ct = headers.get("content-type", headers.get("Content-Type", "")).lower() if isinstance(headers, dict) else ""
+            if "text/html" in ct or body_text.lstrip()[:100].lower().startswith(("<!doctype", "<html")):
                 return None
+            lower_b = body_text.lower()
+            if not any(sig in lower_b for sig in self._AI_RESPONSE_SIGNALS):
+                return None
+            # Parse JSON when available to reject {"error": ...} or {"message": "Unauthorized"} 200 responses
+            try:
+                parsed = json.loads(body_text)
+                if isinstance(parsed, dict):
+                    if "error" in parsed or "errors" in parsed:
+                        return None
+                    msg_val = str(parsed.get("message", "") or parsed.get("response", "")).lower()
+                    if any(w in msg_val for w in ("unauthorized", "forbidden", "authentication required", "invalid api key", "missing token")):
+                        return None
+            except Exception:
+                pass
 
             has_rate_limit = any(
                 h.startswith(("x-ratelimit", "ratelimit"))
@@ -2088,14 +2182,18 @@ class EnvDebugScanner:
         if ResponseContentValidator.is_html_page(body, content_type):
             return None
 
+        # Example / template env files are docs, not leaked production secrets
+        if path.endswith((".example", ".sample", ".template")):
+            return None
+
         if path.startswith("/.env"):
             found_keys = [
                 line.split("=")[0].strip()
                 for line in body.splitlines()
-                if "=" in line
+                if "=" in line and not line.lstrip().startswith("#")
                 and any(sk in line.upper() for sk in self._SENSITIVE_ENV_KEYS)
             ]
-            has_env_pattern = bool(re.search(r"^[A-Z0-9_]+=.+", body, re.MULTILINE))
+            has_env_pattern = bool(re.search(r"^[A-Z][A-Z0-9_]{1,}=.+", body, re.MULTILINE))
             if found_keys or has_env_pattern:
                 return {
                     "id": "AI-ENV-FILE-EXPOSED",
@@ -2140,6 +2238,16 @@ class EnvDebugScanner:
                 }
 
         if path in ("/api/debug", "/api/_debug", "/debug", "/__debug__", "/api/health/env", "/api/config"):
+            lower_b = body.lower()
+            debug_indicators = (
+                "node_env", "process.env", "stacktrace", "traceback",
+                "database", "secret", "apikey", "api_key", "private_key",
+                "debug", "environ", "db_host", "redis",
+            )
+            if path == "/api/config" and not any(ind in lower_b for ind in debug_indicators):
+                return None
+            if len(body.strip()) < 5 or not any(ind in lower_b for ind in debug_indicators + ("env", "version", "commit", "uptime", "config")):
+                return None
             return {
                 "id": "AI-DEBUG-ENDPOINT",
                 "title": f"Debug Endpoint Accessible: {path}",
@@ -2162,7 +2270,7 @@ class EnvDebugScanner:
             }
 
         if path == "/package.json":
-            if '"dependencies"' in body or '"devDependencies"' in body or '"name"' in body:
+            if '"dependencies"' in body or '"devDependencies"' in body or ('"name"' in body and '"version"' in body and '"scripts"' in body):
                 return {
                     "id": "AI-PACKAGE-JSON-EXPOSED",
                     "title": "package.json Publicly Accessible",
@@ -2230,8 +2338,22 @@ class DefaultCredChecker:
                 probe = await self.http.post(
                     url, json={"username": "", "password": ""}, retries=1,
                 )
-                if probe.status not in (404, 405):
-                    return url
+                if probe.status in (404, 405) or self._looks_like_success(probe):
+                    return None
+                # Also send obviously wrong credentials as negative baseline to catch
+                # custom login pages that return 200 containing words like "token"/"session".
+                bogus = await self.http.post(
+                    url,
+                    json={
+                        "username": "__phantomscan_nonexistent_user__",
+                        "password": "__phantomscan_wrong_pass_99__",
+                        "email": "__phantomscan_nonexistent_user__",
+                    },
+                    retries=1,
+                )
+                if self._looks_like_success(bogus):
+                    return None
+                return url
             except Exception:
                 pass
             return None
@@ -2396,22 +2518,23 @@ class AIAppSecurityScanner:
         ):
             firebase_urls.append(match)
 
-        # ── Sub-scanner 3: Supabase Auditor V2 & Legacy RLSAuditor ────────
+        # ── Sub-scanner 3: Supabase Auditor V2 (with legacy fallback) ────
         supa_auditor = SupabaseAuditorV2(self.http)
         legacy_rls = RLSAuditor(self.http)
 
         unique_supa_urls = list(set(supabase_urls))
         unique_supa_keys = list(set(supabase_keys))
         if unique_supa_urls and unique_supa_keys:
-            logger.info("Running Supabase Auditor V2 & Legacy RLS Auditor...")
+            logger.info("Running Supabase Auditor V2...")
             for supa_url in unique_supa_urls:
                 for supa_key in unique_supa_keys:
                     rls_findings_v2 = await supa_auditor.full_audit(
                         supa_url, supa_key)
                     findings.extend(rls_findings_v2)
-                    legacy_findings = await legacy_rls.audit_supabase(
-                        supa_url, supa_key)
-                    findings.extend(legacy_findings)
+                    if not any(f.get("id") == "AI-SUPABASE-RLS-READ" for f in rls_findings_v2):
+                        legacy_findings = await legacy_rls.audit_supabase(
+                            supa_url, supa_key)
+                        findings.extend(legacy_findings)
 
         # Check key formats in all content
         key_format_findings = await supa_auditor.check_key_format(html_body)
