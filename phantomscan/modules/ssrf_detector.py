@@ -111,17 +111,15 @@ class SSRFDetector:
     async def _test_cloud_metadata(
         self, url: str, param: str, baseline_body: str
     ) -> list[dict[str, Any]]:
-        findings: list[dict[str, Any]] = []
-        for provider, meta_url, extra_headers in CLOUD_METADATA_URLS:
+        async def _probe(provider: str, meta_url: str, extra_headers: dict[str, str]) -> dict[str, Any] | None:
             try:
                 response = await self.http.get(
                     url, params={param: meta_url},
                     headers=extra_headers, retries=1,
                 )
                 body = response.text()
-                # Ignore if response status is not 200, or if response is identical to target homepage
                 if response.status == 200 and self._contains_metadata(body, provider, baseline_body):
-                    findings.append({
+                    return {
                         "id": f"SSRF-CLOUD-{provider.split()[0].upper()}",
                         "title": f"SSRF — {provider} Cloud Metadata Exposed",
                         "severity": "critical",
@@ -145,11 +143,19 @@ class SSRFDetector:
                             "https://cwe.mitre.org/data/definitions/918.html",
                             "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/",
                         ],
-                    })
-                    return findings  # one cloud metadata finding is sufficient
+                    }
             except Exception:
-                continue
-        return findings
+                return None
+            return None
+
+        results = await asyncio.gather(
+            *(_probe(provider, meta_url, extra_headers) for provider, meta_url, extra_headers in CLOUD_METADATA_URLS),
+            return_exceptions=True,
+        )
+        for item in results:
+            if isinstance(item, dict):
+                return [item]  # one cloud metadata finding is sufficient
+        return []
 
     async def _test_ssrf_bypass(
         self, url: str, param: str, baseline_body: str

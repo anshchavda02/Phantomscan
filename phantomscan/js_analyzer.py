@@ -316,14 +316,17 @@ class JSRouteExtractor:
                         else "Remove hardcoded credentials, secret keys, and tokens from client-accessible JavaScript files."
                     )
                     masked = _mask_secret(secret_val)
+                    raw_loc = source_name if source_name != "inline_html" else base
+                    display_loc = raw_loc if len(raw_loc) <= 200 else raw_loc[:197] + "..."
                     secret_findings.append({
                         "id": "JS-PUBLIC-IDENTIFIER" if is_public_id else "JS-EXPOSED-SECRET",
                         "title": f"{sec_name} Disclosed in Client-Side JavaScript",
                         "severity": severity,
                         "confidence": "high",
+                        "verification_method": "passive_observation",
                         "category": "web",
-                        "target": source_name if source_name != "inline_html" else base,
-                        "evidence": f"Pattern matched: {sec_name}\nLocation: {source_name}\nSnippet: ...{masked}...",
+                        "target": display_loc,
+                        "evidence": f"Pattern matched: {sec_name}\nLocation: {display_loc}\nSnippet: ...{masked}...",
                         "recommendation": rec,
                     })
 

@@ -114,7 +114,7 @@ async function main() {
 
     try {
       const contextOpts = {
-        userAgent: "PhantomScan/2.3 authorized-security-assessment",
+        userAgent: "PhantomScan/2.4 authorized-security-assessment",
         ignoreHTTPSErrors: true,
       };
       if (request.headers && typeof request.headers === "object") {
@@ -356,7 +356,7 @@ async function main() {
       try {
         response = await fetch(fetchUrl, {
           method: "GET",
-          headers: {"User-Agent": "PhantomScan/2.3 authorized-security-assessment"},
+          headers: {"User-Agent": "PhantomScan/2.4 authorized-security-assessment"},
           signal: AbortSignal.timeout((request.timeout_seconds || 5) * 1000)
         });
       } catch (fetchErr) {
@@ -364,7 +364,7 @@ async function main() {
           fetchUrl = fallbackUrl;
           response = await fetch(fetchUrl, {
             method: "GET",
-            headers: {"User-Agent": "PhantomScan/2.3 authorized-security-assessment"},
+            headers: {"User-Agent": "PhantomScan/2.4 authorized-security-assessment"},
             signal: AbortSignal.timeout((request.timeout_seconds || 5) * 1000)
           });
         } else {

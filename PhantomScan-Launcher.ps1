@@ -41,7 +41,7 @@ function Write-Title {
     }
     Write-AsciiLogo
     Write-Host "============================================================" -ForegroundColor DarkCyan
-    Write-Host " PhantomScan 2.3.0 - Authorized Security Assessment" -ForegroundColor White
+    Write-Host " PhantomScan 2.4.0 - Authorized Security Assessment" -ForegroundColor White
     Write-Host "============================================================" -ForegroundColor DarkCyan
     Write-Host "Use only on systems you own or have written authorization to test." -ForegroundColor Yellow
     Write-Host ""
@@ -197,7 +197,7 @@ while ($true) {
     Write-Host "  5. Network scan        Intensive Go Portscanner focused profile"
     Write-Host "  6. Advanced scan       Run 40+ advanced security modules (Logic, IDOR, AI Security, Takeover, PII, etc.)"
     Write-Host "  7. Deep scan           Comprehensive All-in-One: Full Recon + Deep Crawling + Top 1000 Ports + All 40+ Security Modules"
-    Write-Host "  8. AI App Security     Target AI-generated / vibe-coded web app vulns (Keys, RLS, Prompts, CRUD, .env)"
+    Write-Host "  8. AI App Security     Target AI-generated / vibe-coded & MCP web app vulns (Keys, RLS, MCP, Prompts, CRUD, .env)"
     Write-Host "  9. Local/Vulnerable    Tailored audit for local apps & vulnerable testbeds (Juice Shop, DVWA, WebGoat)"
     Write-Host " 10. Differential scan   Compare Staging vs Production security posture (--diff-env)"
     Write-Host " 11. Mobile API scan     Extract & test backend APIs from APK or IPA binaries"
@@ -550,14 +550,15 @@ while ($true) {
 
     if ($mode -eq "17") {
         Write-Host "Select Test Suite:" -ForegroundColor White
-        Write-Host "  1. Full test suite (528+ unit & integration tests)"
+        Write-Host "  1. Full test suite (571 unit & integration tests)"
         Write-Host "  2. False positive regression tests"
         Write-Host "  3. Polyglot engine integration tests (Go, Rust, Node)"
         Write-Host "  4. Python regression verification script (live network validation)"
         Write-Host "  5. Hardened engine test suite (tests/test_engine_hardening.py)"
         Write-Host "  6. Audit fixes & capability upgrades suite (test_audit_fixes_and_enhancements.py)"
         Write-Host "  7. Node.js browser engine unit tests"
-        $tChoice = Read-Choice "Choose test suite" @("1", "2", "3", "4", "5", "6", "7") "1"
+        Write-Host "  8. 2025-2026 CVE, MCP & supply chain suite (test_cve_2025_2026_updates.py)"
+        $tChoice = Read-Choice "Choose test suite" @("1", "2", "3", "4", "5", "6", "7", "8") "1"
         switch ($tChoice) {
             "1" {
                 Write-Host "Running pytest across all test suites..." -ForegroundColor Cyan
@@ -589,6 +590,10 @@ while ($true) {
                 Push-Location (Join-Path $Root "engines\node")
                 try { node --test browser_engine.test.js } finally { Pop-Location }
             }
+            "8" {
+                Write-Host "Running 2025-2026 CVE, MCP & supply chain tests..." -ForegroundColor Cyan
+                & $Python -m pytest tests/test_cve_2025_2026_updates.py -v --tb=short
+            }
         }
         Wait-UserReturn
         continue
@@ -600,7 +605,7 @@ while ($true) {
         Write-Host "  2. CORS Misconfiguration Engine            (--modules cors_analyzer)"
         Write-Host "  3. Information Disclosure & Traces Hunter  (--modules info_disclosure)"
         Write-Host "  4. Cookie Security & Flags Analyzer        (--modules cookie_analyzer)"
-        Write-Host "  5. Known Vulnerabilities (CVE) Engine      (--modules cve_engine)"
+        Write-Host "  5. Known Vulnerabilities (CVE) Engine      (--modules cve_engine) [2025-2026 CVEs]"
         Write-Host "  6. ALL 5 Specialized Passive/Config Suites (ssl, cors, info, cookies, cve)"
         Write-Host "  7. Injection & RCE Suite                   (sqli, xss, ssti, path_traversal, oob)"
         Write-Host "  8. API & Auth Suite                        (jwt_oauth, idor, graphql, websocket, ssrf, race)"

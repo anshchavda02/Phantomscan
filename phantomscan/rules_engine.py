@@ -89,7 +89,7 @@ class RuleEngine:
 
                 try:
                     async with session.request(
-                        method, url, data=body or None, proxy=proxy,
+                        method, url, data=body or None, headers=req.get("headers") or None, proxy=proxy,
                         timeout=aiohttp.ClientTimeout(total=6),
                         allow_redirects=req.get("redirects", False),
                     ) as response:

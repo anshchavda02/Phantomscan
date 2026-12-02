@@ -22,6 +22,11 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r'deepseek[_-]?api[_-]?key["\s]*[:=]["\s]*([a-zA-Z0-9]{32,})', re.I), "DeepSeek API Key"),
     (re.compile(r"""["'`]\s*(re_[a-zA-Z0-9_]{24,})\s*["'`]"""), "Resend API Key"),
     (re.compile(r"\bhf_[a-zA-Z0-9]{34,}\b"), "HuggingFace Access Token"),
+    (re.compile(r"\blsv2_(?:pt|sk)_[a-zA-Z0-9_]{32,}\b"), "LangSmith API Key"),
+    (re.compile(r"\blin_api_[a-zA-Z0-9]{30,}\b"), "Linear API Key"),
+    (re.compile(r"\bntn_[a-zA-Z0-9]{40,}\b"), "Notion Integration Token"),
+    (re.compile(r"\bcsk-[a-zA-Z0-9]{32,}\b"), "Cerebras API Key"),
+    (re.compile(r"\bvck_[a-zA-Z0-9]{30,}\b"), "Vercel AI Key"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
     (re.compile(r"\bghp_[a-zA-Z0-9]{36}\b"), "GitHub Personal Token"),
     (re.compile(r"\bgho_[a-zA-Z0-9]{36}\b"), "GitHub OAuth Token"),
@@ -49,6 +54,10 @@ _KNOWN_LIBRARIES: dict[str, re.Pattern[str]] = {
     "Bootstrap": re.compile(r"\bbootstrap(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
     "Lodash": re.compile(r"\blodash(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
     "Moment.js": re.compile(r"\bmoment(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Axios": re.compile(r"\baxios(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "DOMPurify": re.compile(r"\bdompurify(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Next.js": re.compile(r"\bnext(?:\.js)?(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
+    "Vite": re.compile(r"\bvite(?:[.\-/@]v?|\s+v)(\d+\.\d+(?:\.\d+)*)\b", re.I),
 }
 
 _VULNERABLE_LIBRARIES: dict[str, list[dict[str, Any]]] = {
@@ -87,6 +96,14 @@ _VULNERABLE_LIBRARIES: dict[str, list[dict[str, Any]]] = {
             "severity": "high",
             "cwe": "CWE-94",
         },
+        {
+            "cve": "CVE-2025-13465",
+            "max_version": (4, 18, 0),
+            "desc": "Prototype pollution / property deletion in _.unset and _.omit and RCE in _.template (CVE-2026-4800)",
+            "fixed": "4.18.0",
+            "severity": "high",
+            "cwe": "CWE-1321",
+        },
     ],
     "AngularJS": [
         {
@@ -116,6 +133,88 @@ _VULNERABLE_LIBRARIES: dict[str, list[dict[str, Any]]] = {
             "fixed": "4.3.1",
             "severity": "medium",
             "cwe": "CWE-79",
+        },
+    ],
+    "Axios": [
+        {
+            "cve": "CVE-2026-101898",
+            "min_version": (1, 0, 0),
+            "max_version": (1, 20, 0),
+            "desc": "Proxy bypass, SSRF, and HTTP redirect / form-data serialization vulnerabilities",
+            "fixed": "1.20.0",
+            "severity": "high",
+            "cwe": "CWE-444",
+        },
+    ],
+    "DOMPurify": [
+        {
+            "cve": "CVE-2026-116802",
+            "max_version": (3, 4, 17),
+            "desc": "XSS sanitizer bypass in IN_PLACE / SMIL / DOM clobbering modes",
+            "fixed": "3.4.17",
+            "severity": "high",
+            "cwe": "CWE-79",
+        },
+    ],
+    "React": [
+        {
+            "cve": "CVE-2025-55182",
+            "min_version": (19, 0, 0),
+            "max_version": (19, 2, 1),
+            "excluded_versions": {(19, 0, 1), (19, 1, 2)},
+            "desc": "React2Shell: Server Components Flight protocol deserialization RCE",
+            "fixed": "19.2.1",
+            "severity": "critical",
+            "cwe": "CWE-502",
+        },
+    ],
+    "Next.js": [
+        {
+            "cve": "CVE-2025-29927",
+            "min_version": (11, 1, 5),
+            "max_version": (15, 2, 3),
+            "excluded_versions": {(12, 3, 5), (13, 5, 9), (14, 2, 25)},
+            "desc": "Middleware authorization bypass via x-middleware-subrequest header",
+            "fixed": "15.2.3",
+            "severity": "critical",
+            "cwe": "CWE-287",
+        },
+        {
+            "cve": "CVE-2025-55182",
+            "min_version": (15, 0, 0),
+            "max_version": (15, 5, 7),
+            "desc": "React2Shell: App Router React Server Components Flight RCE",
+            "fixed": "15.5.7",
+            "severity": "critical",
+            "cwe": "CWE-502",
+        },
+        {
+            "cve": "CVE-2026-96889",
+            "min_version": (15, 5, 7),
+            "max_version": (15, 5, 28),
+            "desc": "Image Optimization SVG use-after-free RCE via sharp/librsvg",
+            "fixed": "15.5.28",
+            "severity": "critical",
+            "cwe": "CWE-416",
+        },
+    ],
+    "Vite": [
+        {
+            "cve": "CVE-2025-30208",
+            "max_version": (6, 2, 3),
+            "desc": "Dev server server.fs.deny bypass arbitrary file read (?raw??)",
+            "fixed": "6.2.3",
+            "severity": "high",
+            "cwe": "CWE-200",
+        },
+        {
+            "cve": "CVE-2026-39364",
+            "min_version": (7, 1, 0),
+            "max_version": (7, 3, 2),
+            "desc": "Dev server server.fs.deny canonicalization bypass arbitrary file read",
+            "fixed": "7.3.2",
+            "severity": "high",
+            "cwe": "CWE-180",
         },
     ],
 }
@@ -293,44 +392,59 @@ class SupplyChainAnalyzer:
     ) -> list[dict[str, Any]]:
         findings: list[dict[str, Any]] = []
         found_types: set[str] = set()
+        seen_values: set[str] = set()
+        ai_keywords = ("gemini", "generativeai", "google_ai", "googleai", "genai", "vertex")
 
         for pattern, secret_type in _SECRET_PATTERNS:
-            if secret_type in found_types:
-                continue
-            matches = pattern.findall(js_content)
-            if matches:
-                # Filter out common false positives
-                real_matches = [
-                    m for m in matches
-                    if not self._is_false_positive(m, secret_type)
-                ]
-                if real_matches:
-                    found_types.add(secret_type)
-                    is_public_id = secret_type == "Google Public API Key"
-                    findings.append({
-                        "id": f"SC-SECRET-{secret_type.upper().replace(' ', '-')}",
-                        "title": f"{secret_type} Exposed in JavaScript" if is_public_id else f"Hardcoded {secret_type} Exposed in JavaScript",
-                        "severity": "low" if is_public_id else ("high" if "live" in secret_type.lower() or "AWS" in secret_type else "medium"),
-                        "confidence": "high" if secret_type in ("AWS Access Key ID", "Stripe Live Secret Key", "GitHub Personal Token", "Google Public API Key") else "medium",
-                        "category": "supply-chain",
-                        "target": target,
-                        "evidence": (
-                            f"Found {len(real_matches)} potential {secret_type}(s) "
-                            f"in JavaScript source code.\n"
-                            f"Sample (redacted): {self._redact(str(real_matches[0]))}"
-                        ),
-                        "recommendation": (
-                            "Verify that this public client API key is restricted to authorized "
-                            "HTTP referrers, origins, and API scopes in its cloud provider console."
-                            if is_public_id
-                            else (
-                                "Remove all secrets from client-side JavaScript. "
-                                "Use environment variables and server-side proxy "
-                                "endpoints instead. Rotate exposed credentials "
-                                "immediately."
-                            )
-                        ),
-                    })
+            for match_obj in pattern.finditer(js_content):
+                raw_val = (
+                    match_obj.group(match_obj.lastindex)
+                    if match_obj.lastindex
+                    else match_obj.group(0)
+                ).strip()
+                if not raw_val or raw_val in seen_values:
+                    continue
+                if self._is_false_positive(raw_val, secret_type):
+                    continue
+
+                effective_type = secret_type
+                if secret_type == "Google AI API Key":
+                    start = max(0, match_obj.start() - 200)
+                    end = min(len(js_content), match_obj.end() + 200)
+                    ctx = js_content[start:end].lower()
+                    if not any(kw in ctx for kw in ai_keywords):
+                        effective_type = "Google Public API Key"
+
+                if effective_type in found_types:
+                    continue
+                found_types.add(effective_type)
+                seen_values.add(raw_val)
+
+                is_public_id = effective_type == "Google Public API Key"
+                findings.append({
+                    "id": f"SC-SECRET-{effective_type.upper().replace(' ', '-')}",
+                    "title": f"{effective_type} Exposed in JavaScript" if is_public_id else f"Hardcoded {effective_type} Exposed in JavaScript",
+                    "severity": "low" if is_public_id else ("high" if "live" in effective_type.lower() or "AWS" in effective_type else "medium"),
+                    "confidence": "high" if effective_type in ("AWS Access Key ID", "Stripe Live Secret Key", "GitHub Personal Token", "Google Public API Key") else "medium",
+                    "verification_method": "passive_observation",
+                    "category": "supply-chain",
+                    "target": target,
+                    "evidence": (
+                        f"Found potential {effective_type} in JavaScript source code.\n"
+                        f"Sample (redacted): {self._redact(raw_val)}"
+                    ),
+                    "recommendation": (
+                        "Verify that this public client API key is restricted to authorized "
+                        "HTTP referrers, origins, and API scopes in its cloud provider console."
+                        if is_public_id
+                        else (
+                            "Remove all secrets from client-side JavaScript. "
+                            "Use environment variables and server-side proxy "
+                            "endpoints instead. Rotate exposed credentials "
+                            "immediately."
+                        )
+                    ),
+                })
         return findings
 
     def _detect_outdated_libraries(
@@ -351,9 +465,17 @@ class SupplyChainAnalyzer:
                 matched_vuln = None
                 for vr in vuln_records:
                     max_v = vr["max_version"]
-                    max_len = max(len(v_nums), len(max_v))
+                    min_v = vr.get("min_version")
+                    excluded = vr.get("excluded_versions", set())
+                    max_len = max(len(v_nums), len(max_v), len(min_v) if min_v else 0)
                     v_pad = v_nums + (0,) * (max_len - len(v_nums))
                     m_pad = max_v + (0,) * (max_len - len(max_v))
+                    if v_pad in {ev + (0,) * (max_len - len(ev)) for ev in excluded}:
+                        continue
+                    if min_v is not None:
+                        min_pad = min_v + (0,) * (max_len - len(min_v))
+                        if v_pad < min_pad:
+                            continue
                     if v_pad < m_pad:
                         matched_vuln = vr
                         break

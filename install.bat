@@ -9,7 +9,7 @@ set "DESKTOP=%USERPROFILE%\Desktop"
 if exist "%USERPROFILE%\OneDrive\Desktop" set "DESKTOP=%USERPROFILE%\OneDrive\Desktop"
 
 echo ============================================================
-echo PhantomScan 2.3.0 Windows Installer
+echo PhantomScan 2.4.0 Windows Installer
 echo Authorized security assessment use only.
 echo ============================================================
 echo.
@@ -194,7 +194,7 @@ set "PYTHONPATH=%ROOT%;%ROOT%\modules;%PYTHONPATH%"
 
 echo.
 echo ============================================================
-echo [ok] PhantomScan 2.3.0 installation complete!
+echo [ok] PhantomScan 2.4.0 installation complete!
 echo ============================================================
 if exist "%DESKTOP%\PhantomScan Launcher.bat" (
     echo [ok] Desktop launcher created: %DESKTOP%\PhantomScan Launcher.bat

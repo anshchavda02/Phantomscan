@@ -242,6 +242,51 @@ CHAIN_DEFINITIONS: list[dict[str, Any]] = [
             "3. Full admin takeover with unrestricted API access",
         ],
     },
+    {
+        "chain_id": "AUTH-29927",
+        "name": "Next.js Middleware Bypass → Administrative Takeover",
+        "requires": {"middleware_bypass", "admin_panel"},
+        "severity": "critical",
+        "description": (
+            "Next.js x-middleware-subrequest authorization bypass combined with "
+            "exposed administrative panels enables unauthenticated admin takeover."
+        ),
+        "attack_path": [
+            "1. Identify Next.js protected administrative or API routes",
+            "2. Inject x-middleware-subrequest header (CVE-2025-29927)",
+            "3. Bypass middleware authentication checks and access admin interface",
+        ],
+    },
+    {
+        "chain_id": "MCP-001",
+        "name": "Exposed MCP Server + AI Secret Leak → Agent Tool & Credential Compromise",
+        "requires": {"mcp_exposed", "ai_secret_exposed"},
+        "severity": "critical",
+        "description": (
+            "An unauthenticated Model Context Protocol (MCP) server combined with "
+            "exposed LLM/agent API keys enables unauthorized tool execution and credential theft."
+        ),
+        "attack_path": [
+            "1. Discover unauthenticated MCP HTTP/SSE endpoint or .mcp.json manifest",
+            "2. Extract exposed LLM/SaaS credentials",
+            "3. Invoke or poison exposed MCP tools without authentication",
+        ],
+    },
+    {
+        "chain_id": "VITE-001",
+        "name": "Vite Dev Server fs.deny Bypass → Environment Credential Compromise",
+        "requires": {"vite_fs_bypass", "env_file_exposed"},
+        "severity": "critical",
+        "description": (
+            "Vite dev server server.fs.deny bypass (?raw?? / ?raw) exposes "
+            "sensitive .env configuration and backend credentials."
+        ),
+        "attack_path": [
+            "1. Detect exposed Vite dev server",
+            "2. Bypass server.fs.deny using ?raw query parameters",
+            "3. Extract .env secrets and database credentials",
+        ],
+    },
 ]
 
 # Mapping from common finding titles/IDs to chain tags
@@ -322,6 +367,17 @@ _FINDING_TAG_MAP: dict[str, str] = {
     "lfi": "path_traversal",
     "proto-pollution": "prototype_pollution",
     "prototype pollution": "prototype_pollution",
+    "cve-2025-29927": "middleware_bypass",
+    "x-middleware-subrequest": "middleware_bypass",
+    "middleware authorization bypass": "middleware_bypass",
+    "ai-mcp-server-exposed": "mcp_exposed",
+    "ai-mcp-config-exposed": "mcp_exposed",
+    "model context protocol": "mcp_exposed",
+    "server.fs.deny": "vite_fs_bypass",
+    "vite dev server": "vite_fs_bypass",
+    "langsmith": "ai_secret_exposed",
+    "openai": "ai_secret_exposed",
+    "anthropic": "ai_secret_exposed",
 }
 
 

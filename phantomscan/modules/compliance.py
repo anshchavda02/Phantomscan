@@ -22,6 +22,8 @@ OWASP_TOP10_2021 = {
             "idor", "bola", "access control", "privilege escalation", "authorization",
             "mass assignment", "path traversal", "path-traversal", "lfi", "rfi",
             "directory traversal", "cors misconfiguration", "csrf",
+            "middleware bypass", "x-middleware-subrequest", "access control bypass",
+            "unauthenticated mcp",
         ],
     },
     "A02:2021": {
@@ -30,7 +32,8 @@ OWASP_TOP10_2021 = {
             "ssl 2.0", "ssl 3.0", "tls 1.0", "tls 1.1", "weak cipher",
             "expired certificate", "self-signed certificate", "plaintext credential",
             "unencrypted transmission", "cleartext http", "weak secret",
-            "broken crypto", "weak hash", "md5", "sha1",
+            "broken crypto", "weak hash", "md5", "sha1", "weak prng",
+            "algorithm downgrade",
         ],
     },
     "A03:2021": {
@@ -39,6 +42,7 @@ OWASP_TOP10_2021 = {
             "sql injection", "sqli", "cross-site scripting", "xss", "command injection",
             "ssti", "prototype pollution", "graphql injection", "nosql injection",
             "ldap injection", "code injection", "remote code execution",
+            "serialization injection",
         ],
     },
     "A04:2021": {
@@ -53,7 +57,7 @@ OWASP_TOP10_2021 = {
         "keywords": [
             "security header", "header", "directory listing", "debug mode",
             "default configuration", "introspection", "misconfiguration", "phpinfo",
-            "server-status", "stack trace",
+            "server-status", "stack trace", "mcp config", "server.fs.deny",
         ],
     },
     "A06:2021": {
@@ -61,6 +65,8 @@ OWASP_TOP10_2021 = {
         "keywords": [
             "outdated library", "vulnerable component", "supply chain", "cve-",
             "subresource integrity", "outdated dependency", "known vulnerability",
+            "react2shell", "php2shell", "node2shell", "wp2shell", "nginx2root",
+            "redishell", "ingressnightmare", "langgrinch",
         ],
     },
     "A07:2021": {
@@ -251,6 +257,8 @@ class ComplianceReporter:
                 "title": "OWASP Top 10 (2021) Compliance Status",
                 "severity": "info",
                 "confidence": "high",
+                "module": "compliance",
+                "verification_method": "passive_observation",
                 "category": "compliance",
                 "target": target,
                 "evidence": self._format_compliance(owasp_results, "OWASP Top 10"),
@@ -271,6 +279,8 @@ class ComplianceReporter:
                 "title": "PCI DSS v4.0 Compliance Status",
                 "severity": "info",
                 "confidence": "high",
+                "module": "compliance",
+                "verification_method": "passive_observation",
                 "category": "compliance",
                 "target": target,
                 "evidence": self._format_compliance(pci_results, "PCI DSS v4.0"),
@@ -290,6 +300,8 @@ class ComplianceReporter:
                 "title": "NIST 800-53 Control Mapping",
                 "severity": "info",
                 "confidence": "high",
+                "module": "compliance",
+                "verification_method": "passive_observation",
                 "category": "compliance",
                 "target": target,
                 "evidence": self._format_compliance(nist_results, "NIST 800-53"),
@@ -364,6 +376,17 @@ class ComplianceReporter:
                     f"{raw_id} {norm_id} "
                     f"{f.get('cwe', '')} {f.get('owasp_category', '')}"
                 ).lower()
+
+                # Intentionally public client-side identifiers (e.g. Google Maps/Search API key,
+                # Stripe publishable key) are NOT secret stored data and must not fail PCI 3.4 or IA-5.
+                sev_lower = str(f.get("severity", "")).lower()
+                title_lower = str(f.get("title", "")).lower()
+                is_public_client_id = (
+                    raw_id.upper() in ("JS-PUBLIC-IDENTIFIER", "SC-SECRET-GOOGLE-PUBLIC-API-KEY")
+                    or (sev_lower in ("low", "info") and any(w in title_lower for w in ("public", "publishable")))
+                )
+                if is_public_client_id and control_id in ("3.4", "IA-5"):
+                    continue
 
                 if (
                     is_owasp_match

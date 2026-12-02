@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 
 def main(*args: Any, **kwargs: Any) -> Any:

@@ -2108,6 +2108,8 @@ class EnvDebugScanner:
         "/package.json", "/vite.config.js.map",
         "/next.config.js", "/vercel.json",
         "/netlify.toml",
+        # AI Agent / MCP config exposure
+        "/.mcp.json", "/mcp.json",
     ]
 
     _SENSITIVE_ENV_KEYS = frozenset({
@@ -2291,6 +2293,25 @@ class EnvDebugScanner:
                     "references": ["CWE-200"],
                 }
 
+        if path in ("/.mcp.json", "/mcp.json"):
+            if '"mcpServers"' in body or ('"command"' in body and '"args"' in body):
+                return {
+                    "id": "AI-MCP-CONFIG-EXPOSED",
+                    "title": f"Model Context Protocol (MCP) Config Exposed: {path}",
+                    "severity": "critical",
+                    "confidence": "high",
+                    "category": MODULE_GROUP,
+                    "target": url,
+                    "evidence": (
+                        f"URL: {url}\n"
+                        "Exposed MCP configuration leaks server commands, tool definitions, and embedded API credentials."
+                    ),
+                    "recommendation": (
+                        "Exclude .mcp.json and mcp.json from web-served directories and rotate any embedded tokens."
+                    ),
+                    "references": ["CWE-538", "CVE-2025-59536"],
+                }
+
         return None
 
 
@@ -2421,6 +2442,81 @@ class DefaultCredChecker:
 # ═══════════════════════════════════════════════════════════════════════════
 # Orchestrator — Main module entry point
 # ═══════════════════════════════════════════════════════════════════════════
+
+class MCPExposureDetector:
+    """Detect unauthenticated Model Context Protocol (MCP) & LangChain agent endpoints."""
+
+    MCP_PATHS: list[str] = [
+        "/.well-known/mcp.json",
+        "/mcp",
+        "/api/mcp",
+        "/sse",
+        "/v1/models",
+    ]
+
+    def __init__(self, http: RobustHTTPClient) -> None:
+        self.http = http
+
+    async def scan(self, target: str) -> list[dict[str, Any]]:
+        from urllib.parse import urlparse
+
+        findings: list[dict[str, Any]] = []
+        parsed = urlparse(target)
+        base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else target.rstrip("/")
+
+        for path in self.MCP_PATHS:
+            url = base + path
+            try:
+                resp = await self.http.get(url, retries=1)
+                status = getattr(resp, "status", getattr(resp, "status_code", 0))
+                if status != 200:
+                    continue
+                body = resp.text() if callable(getattr(resp, "text", None)) else str(getattr(resp, "body", ""))
+                headers = getattr(resp, "headers", {}) or {}
+                ct = headers.get("content-type", headers.get("Content-Type", "")).lower() if isinstance(headers, dict) else ""
+                if "text/html" in ct or body.lstrip()[:100].lower().startswith(("<!doctype", "<html")):
+                    continue
+
+                lower_b = body.lower()
+                if '"error"' in lower_b or '"unauthorized"' in lower_b:
+                    continue
+
+                is_mcp = (
+                    '"mcpversion"' in lower_b
+                    or '"protocolversion"' in lower_b
+                    or '"serverinfo"' in lower_b
+                    or '"mcpservers"' in lower_b
+                    or ("event: endpoint" in lower_b and "text/event-stream" in ct)
+                    or (path == "/v1/models" and '"object"' in lower_b and '"list"' in lower_b and '"data"' in lower_b)
+                )
+                if not is_mcp:
+                    continue
+
+                findings.append({
+                    "id": "AI-MCP-SERVER-EXPOSED",
+                    "title": f"Unauthenticated MCP / AI Agent Endpoint Exposed: {path}",
+                    "severity": "high",
+                    "confidence": "high",
+                    "verification_method": "active_confirmation",
+                    "category": MODULE_GROUP,
+                    "target": url,
+                    "evidence": (
+                        f"GET {url} returned HTTP {status} without authentication.\n"
+                        f"Content-Type: {ct or 'unknown'}\n"
+                        f"Response preview: {body[:250]}"
+                    ),
+                    "recommendation": (
+                        "Require OAuth 2.1 or mutual TLS authentication on all MCP HTTP/SSE and LLM gateway endpoints, "
+                        "and sandbox tool execution environments."
+                    ),
+                    "cwe": "CWE-306",
+                    "references": ["https://modelcontextprotocol.io/specification/", "CVE-2025-6514"],
+                })
+            except Exception as exc:
+                logger.debug("MCP probe error for %s: %s", url, exc)
+
+        return findings
+
 
 class AIAppSecurityScanner:
     """Orchestrate all AI / vibe-coded web application security sub-scanners.
@@ -2556,6 +2652,7 @@ class AIAppSecurityScanner:
         crud_checker = CRUDOwnershipChecker(self.http) if api_endpoints else None
         env_scanner = EnvDebugScanner(self.http)
         cred_checker = DefaultCredChecker(self.http)
+        mcp_detector = MCPExposureDetector(self.http)
 
         async def _noop() -> list[dict[str, Any]]:
             return []
@@ -2569,6 +2666,7 @@ class AIAppSecurityScanner:
             crud_checker.check(api_endpoints) if crud_checker else _noop(),
             env_scanner.scan(target),
             cred_checker.check(target),
+            mcp_detector.scan(target),
         ]
         sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
         for r in sub_results:

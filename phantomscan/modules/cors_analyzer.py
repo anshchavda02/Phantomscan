@@ -212,8 +212,10 @@ class CORSAnalyzer:
 
         # 2. Active origin reflection testing
         if self.http:
-            from urllib.parse import urljoin
+            import asyncio
+            from urllib.parse import urljoin, urlparse
             targets_to_test = [base_url]
+            static_exts = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico")
             for obs in observations:
                 name = obs.get("name", "")
                 val = obs.get("value")
@@ -227,18 +229,30 @@ class CORSAnalyzer:
                         if cand_url and not cand_url.startswith("http") and cand_url.startswith("/"):
                             cand_url = urljoin(base_url.rstrip("/") + "/", cand_url.lstrip("/"))
                         if cand_url.startswith("http") and cand_url not in targets_to_test:
+                            if urlparse(cand_url).path.lower().endswith(static_exts):
+                                continue
                             targets_to_test.append(cand_url)
-                            if len(targets_to_test) >= 10:
+                            if len(targets_to_test) >= 6:
                                 break
-                if len(targets_to_test) >= 10:
+                if len(targets_to_test) >= 6:
                     break
 
+            sem = asyncio.Semaphore(6)
+
+            async def _probe_url(u: str) -> list[Finding]:
+                async with sem:
+                    return await self.test_origin_reflection(self.http, u)
+
+            unique_urls = []
             for u in targets_to_test:
-                if u in tested_urls:
-                    continue
-                tested_urls.add(u)
-                active_res = await self.test_origin_reflection(self.http, u)
-                findings.extend(active_res)
+                if u not in tested_urls:
+                    tested_urls.add(u)
+                    unique_urls.append(u)
+
+            results = await asyncio.gather(*(_probe_url(u) for u in unique_urls), return_exceptions=True)
+            for active_res in results:
+                if isinstance(active_res, list):
+                    findings.extend(active_res)
 
         # Deduplicate findings by id + target
         deduped: dict[str, Finding] = {}

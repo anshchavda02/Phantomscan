@@ -1,0 +1,42 @@
+id: mcp-server-unauth-exposure
+info:
+  name: Unauthenticated Model Context Protocol (MCP) Server Exposure
+  author: phantomscan
+  severity: high
+  description: An AI agent Model Context Protocol (MCP) HTTP/SSE endpoint or manifest is publicly accessible without authentication, potentially exposing internal tools, resources, and prompt-injection execution vectors.
+  tags: exposure,ai,mcp,api,high
+  reference:
+    - https://modelcontextprotocol.io/specification/
+    - https://owasp.org/www-project-top-10-for-large-language-model-applications/
+  metadata:
+    cvss-score: 8.2
+
+requests:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.well-known/mcp.json"
+      - "{{BaseURL}}/mcp"
+      - "{{BaseURL}}/api/mcp"
+      - "{{BaseURL}}/sse"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        condition: or
+        part: body
+        words:
+          - "\"mcpVersion\""
+          - "\"protocolVersion\""
+          - "\"serverInfo\""
+          - "event: endpoint"
+          - "\"capabilities\""
+      - type: word
+        negative: true
+        part: body
+        condition: or
+        words:
+          - "<!DOCTYPE"
+          - "<html"
+          - "\"error\""
+          - "\"unauthorized\""

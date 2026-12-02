@@ -1138,9 +1138,14 @@ def analyze_security_headers(
 
     # CSP — check both header AND meta tag (document/HTML/SVG responses only)
     if not is_non_html_api and not csp_result.present:
+        csp_impact = (
+            "Enforcing Content-Security-Policy header missing (only Content-Security-Policy-Report-Only is set)."
+            if ha.has_header("content-security-policy-report-only")
+            else "XSS is harder to mitigate without a CSP."
+        )
         missing.append((
             "Content-Security-Policy",
-            "XSS is harder to mitigate without a CSP.",
+            csp_impact,
             HEADER_SEVERITY["content-security-policy"],
         ))
 
@@ -1200,6 +1205,7 @@ def analyze_security_headers(
             title="Security headers policy incomplete",
             severity=overall_severity,  # type: ignore[arg-type]
             confidence="high",
+            verification_method="passive_observation",
             category="web",
             target=url,
             evidence=evidence_lines,
@@ -1330,10 +1336,20 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
             tech.append(entry)
 
         # Compound components in Server banner (e.g., Apache/2.4.41 (Ubuntu) PHP/8.1.2 OpenSSL/1.1.1f)
-        for sub_match in re.finditer(r"\b(PHP|OpenSSL|nginx|Apache|LiteSpeed)/(\d[\d.]+[a-z]?)", server, re.I):
+        for sub_match in re.finditer(r"\b(PHP|OpenSSL|nginx|Apache|LiteSpeed|Traefik|HFS)/(\d[\d.]+[a-z]?)", server, re.I):
             sub_raw = sub_match.group(1)
             sub_ver = sub_match.group(2)
-            sub_name = "PHP" if sub_raw.lower() == "php" else ("OpenSSL" if sub_raw.lower() == "openssl" else sub_raw)
+            sub_low = sub_raw.lower()
+            if sub_low == "php":
+                sub_name = "PHP"
+            elif sub_low == "openssl":
+                sub_name = "OpenSSL"
+            elif sub_low == "hfs":
+                sub_name = "Rejetto HFS"
+            elif sub_low == "traefik":
+                sub_name = "Traefik"
+            else:
+                sub_name = sub_raw
             existing = next((t for t in tech if t.get("name", "").lower() == sub_name.lower()), None)
             if existing:
                 if not existing.get("version"):
@@ -1341,13 +1357,34 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
             else:
                 tech.append({"name": sub_name, "version": sub_ver, "source": "server-header", "confidence": 85, "evidence_methods": 2})
 
+        # Apache Tomcat / Coyote banner
+        tomcat_srv_m = re.search(r"Apache Tomcat/(\d[\d.]+)", server, re.I)
+        if tomcat_srv_m:
+            existing_tc = next((t for t in tech if t.get("name", "").lower() == "apache tomcat"), None)
+            if existing_tc:
+                if not existing_tc.get("version"):
+                    existing_tc["version"] = tomcat_srv_m.group(1)
+                    existing_tc["evidence_methods"] = 2
+            else:
+                tech.append({"name": "Apache Tomcat", "version": tomcat_srv_m.group(1), "source": "server-header", "confidence": 90, "evidence_methods": 2})
+        elif "apache-coyote" in server.lower() and not any(t.get("name", "").lower() == "apache tomcat" for t in tech):
+            tech.append({"name": "Apache Tomcat", "source": "server-header", "confidence": 80})
+
     # X-Powered-By
     powered = str(headers.get("x-powered-by", ""))
     if powered:
-        raw_name = powered.split("/")[0].strip()
-        name = "PHP" if raw_name.lower() == "php" else raw_name
+        raw_name = re.split(r"[/\s]+", powered.strip())[0]
+        low_p = raw_name.lower()
+        if low_p == "php":
+            name = "PHP"
+        elif low_p in ("next.js", "nextjs"):
+            name = "Next.js"
+        elif low_p in ("express",):
+            name = "Express"
+        else:
+            name = raw_name
         entry = {"name": name, "source": "x-powered-by", "confidence": 85, "evidence_methods": 2}
-        m = re.search(r"/(\d[\d.]+)", powered)
+        m = re.search(r"[/\s](\d[\d.]+)", powered)
         if m:
             entry["version"] = m.group(1)
         existing = next((t for t in tech if t.get("name", "").lower() == name.lower()), None)
@@ -1407,9 +1444,21 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
         tech.append({"name": "Varnish Cache", "source": "x-varnish-header", "confidence": 90})
     if "akamai" in str(headers.get("x-check-cacheable", "")).lower():
         tech.append({"name": "Akamai CDN", "source": "akamai-header", "confidence": 80})
-    for banner_kw, banner_name in (("nginx", "nginx"), ("apache", "Apache"), ("litespeed", "LiteSpeed"), ("microsoft-iis", "Microsoft IIS")):
+    for banner_kw, banner_name in (
+        ("nginx", "nginx"),
+        ("apache", "Apache"),
+        ("litespeed", "LiteSpeed"),
+        ("microsoft-iis", "Microsoft IIS"),
+        ("redis", "Redis"),
+        ("traefik", "Traefik"),
+    ):
         if banner_kw in banner_blob and not any(t.get("name", "").lower() == banner_name.lower() for t in tech):
-            tech.append({"name": banner_name, "source": "port-banner", "confidence": 80})
+            ver_match = re.search(rf"{re.escape(banner_kw)}[/:\s_-]+(\d[\d.]+)", banner_blob, re.I)
+            entry_b: dict[str, Any] = {"name": banner_name, "source": "port-banner", "confidence": 80}
+            if ver_match:
+                entry_b["version"] = ver_match.group(1)
+                entry_b["evidence_methods"] = 2
+            tech.append(entry_b)
 
     # Script bundle & discovered-URL signatures (crucial when headless browser runs or initial fetch times out)
     scripts_blob = "\n".join(scripts + discovered_urls).lower()
@@ -1417,6 +1466,7 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
         ("/_next/", "Next.js", "Web Framework", 95),
         ("next.js", "Next.js", "Web Framework", 85),
         ("/_nuxt/", "Nuxt.js", "Web Framework", 95),
+        ("/@vite/client", "Vite", "Build Tool / Dev Server", 95),
         ("wp-content", "WordPress", "CMS", 90),
         ("wp-includes", "WordPress", "CMS", 90),
         ("googletagmanager.com", "Google Tag Manager", "Analytics", 95),
@@ -1482,6 +1532,26 @@ def detect_technologies(observations: list[Any]) -> list[Observation]:
             php_entry["evidence_methods"] = 2
         else:
             tech.append({"name": "PHP", "version": php_ver, "source": "html-phpinfo", "confidence": 95, "evidence_methods": 2})
+
+    tomcat_body_match = re.search(r"apache tomcat/([0-9]+\.[0-9]+\.[0-9]+)", body, re.I)
+    if tomcat_body_match:
+        tc_ver = tomcat_body_match.group(1)
+        tc_entry = next((t for t in tech if t.get("name") == "Apache Tomcat"), None)
+        if tc_entry:
+            tc_entry["version"] = tc_ver
+            tc_entry["evidence_methods"] = 2
+        else:
+            tech.append({"name": "Apache Tomcat", "version": tc_ver, "source": "html-banner", "confidence": 90, "evidence_methods": 2})
+
+    grafana_ver_match = re.search(r'"buildInfo"\s*:\s*\{[^}]*"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', body, re.I)
+    if grafana_ver_match:
+        gf_ver = grafana_ver_match.group(1)
+        gf_entry = next((t for t in tech if t.get("name") == "Grafana"), None)
+        if gf_entry:
+            gf_entry["version"] = gf_ver
+            gf_entry["evidence_methods"] = 2
+        else:
+            tech.append({"name": "Grafana", "version": gf_ver, "source": "html-bootdata", "confidence": 95, "evidence_methods": 2})
 
     return [Observation("technologies", tech, "fingerprint")]
 

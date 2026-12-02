@@ -87,11 +87,22 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
             return t.lower()
 
     seen: set[tuple[str, str, str]] = set()
+    seen_public_google_hosts: set[str] = set()
     output: list[dict[str, Any]] = []
     for finding in findings:
+        fid = str(finding.get("id", ""))
         norm_target = _normalize_target(str(finding.get("target", "")))
         norm_evidence = str(finding.get("evidence", "")).strip()
-        key = (str(finding.get("id", "")), norm_target, norm_evidence)
+        # Collapse duplicate cross-module public Google client API key findings on the same host
+        if fid in ("JS-PUBLIC-IDENTIFIER", "SC-SECRET-GOOGLE-PUBLIC-API-KEY") and "google" in str(finding.get("title", "")).lower():
+            try:
+                host_key = urlparse(norm_target).netloc or norm_target
+            except Exception:
+                host_key = norm_target
+            if host_key in seen_public_google_hosts:
+                continue
+            seen_public_google_hosts.add(host_key)
+        key = (fid, norm_target, norm_evidence)
         if key not in seen:
             seen.add(key)
             output.append(finding)

@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.4.0
+
+- **Expanded Curated CVE Intelligence (`modules/cve_engine.py` & `phantomscan/modules/cve_engine.py`)**:
+  - **PHP November 2026 Critical Batch & PDO SQLi**: Added `CVE-2026-115560` (Session Serializer RCE), `CVE-2026-129289` (PHP-FPM/LSAPI Request Smuggling RCE), `CVE-2026-126714` (`phpAfterShell` Session Cleanup UAF), `CVE-2026-129182` (PHP 8.5 Backtrace UAF), `CVE-2026-128090` (PHAR OpenSSL Signature Bypass), and `CVE-2025-14179` (`ext-pdo_firebird` NUL-byte SQLi) with exact fix thresholds (`8.5.13`, `8.4.28`, `8.3.37`, `8.2.36`).
+  - **Next.js & React Server Components**: Added `CVE-2025-55182` ("React2Shell" RSC Flight Protocol RCE), `CVE-2025-29927` (Middleware `x-middleware-subrequest` Authorization Bypass), `CVE-2026-96889` (Image Optimization `sharp`/`librsvg` SVG UAF RCE), and `GHSA-673q-mjm6-r5xr` (`use cache` Typed Array RCE).
+  - **Web Servers, Proxies & Ingress**: Added Apache HTTP Server `CVE-2026-119618` (`mod_http2` race condition RCE), Apache Tomcat `CVE-2025-24813` (Partial PUT RCE), Nginx `CVE-2026-123007` & `CVE-2026-123633` ("NGINX2root" HTTP/2 integer underflow & UAF), Kubernetes `ingress-nginx` `CVE-2025-1974` ("IngressNightmare"), Traefik `CVE-2026-85595` (`digestAuth` bypass), Oracle HTTP Server `CVE-2026-21962`, and Rejetto HFS `CVE-2026-61500`.
+  - **Runtimes, Crypto, CMS & Infrastructure**: Added Node.js `CVE-2026-111497` ("Node2Shell" Brotli decoder OOB write) & `CVE-2025-55131`, OpenSSL `CVE-2025-15467` (CMS AuthEnvelopedData stack overflow) & `CVE-2026-31789`, WordPress Core `CVE-2026-63030` & `CVE-2026-60137` ("wp2shell" REST batch route confusion + SQLi), Vite `CVE-2025-30208` & `CVE-2026-39364` (`server.fs.deny` bypass), Spring Boot `CVE-2026-22731`, Grafana `CVE-2025-41115`, Redis `CVE-2025-49844` ("RediShell"), and LangChain `CVE-2025-68664` ("LangGrinch").
+  - Added active differential verification for Next.js Middleware Authorization Bypass (`CVE-2025-29927`) inside `CVEEngineScanner`.
+- **New YAML CVE & Exposure Templates (`rules/cve/` & `rules/exposure/`)**:
+  - Added `php-nov2026-rce.yaml`, `apache-http2-rce.yaml`, `nginx-http2-rce.yaml`, `tomcat-partial-put-rce.yaml`, `vite-fs-deny-bypass.yaml`, `wordpress-wp2shell.yaml`, `nextjs-react2shell.yaml`, `nodejs-brotli-rce.yaml`, and `mcp-server-exposure.yaml`.
+  - Updated `phantomscan/rules_engine.py` to forward custom request headers defined in YAML rules.
+- **AI / MCP Security, Recon & Supply Chain Updates**:
+  - Added `MCPExposureDetector` and `.mcp.json` / `mcp.json` configuration exposure detection to `phantomscan/modules/ai_app_security.py`.
+  - Expanded `phantomscan/recon.py` version fingerprinting for `Apache Tomcat`, `Next.js`, `Vite`, `Traefik`, `Grafana`, `Redis`, and `Rejetto HFS`.
+  - Added `Axios` (`CVE-2026-101898`), `DOMPurify` (`CVE-2026-116802`), `React 19`, `Next.js`, `Vite`, and `Lodash` (`CVE-2025-13465` / `CVE-2026-4800`) to `phantomscan/modules/supply_chain.py` with `min_version`/`excluded_versions` boundary support.
+  - Added modern secret patterns (`LangSmith`, `Cerebras`, `Vercel AI`, `Linear`, `Notion`) to `data/secret_patterns.json` and `supply_chain.py`.
+  - Added new exploit chains (`AUTH-29927`, `MCP-001`, `VITE-001`) to `vuln_chain.py` and updated compliance mappings (`compliance.py`).
+- **Google.com Report Audit & False-Positive Fixes**:
+  - Fixed `SupplyChainAnalyzer` classifying public Google Maps/Search `AIzaSy...` client keys as `Hardcoded Google AI API Key` (`medium`) and emitting duplicate `SC-SECRET-GOOGLE-PUBLIC-API-KEY` findings; added Gemini/Vertex context validation and cross-pattern token deduplication.
+  - Added cross-module deduplication in `postprocess.py` for duplicate public Google client API key findings (`JS-PUBLIC-IDENTIFIER` / `SC-SECRET-GOOGLE-PUBLIC-API-KEY`).
+  - Excluded intentionally public frontend identifiers from failing PCI DSS 3.4 (`Protect Stored Data`) and NIST `IA-5` in `ComplianceReporter`, and suppressed secret-rotation warnings in `AINarrativeReporter` when only low-severity public keys exist.
+  - Truncated oversized (>200-char) JS bundle URLs in `JSRouteExtractor` findings and stamped `passive_observation` on header, JS, supply-chain, compliance, and narrative findings.
+  - Passed post-process compliance and narrative findings through `gate_finding()` in `phantomscan.py`.
+  - Parallelized `CORSAnalyzer` origin-reflection and `SSRFDetector` cloud-metadata probes to prevent timeouts on high-latency targets.
+- Expanded automated test suite to 571 tests.
+
 ## 2.3.0
 
 - Added comprehensive **PHP2Shell Detection & Advisory Suite** (`CVE-2026-109618` & `CVE-2026-109619`):

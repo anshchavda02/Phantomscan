@@ -102,6 +102,8 @@ class AINarrativeReporter:
             "title": "Executive Summary & Remediation Narrative",
             "severity": "info",
             "confidence": "high",
+            "module": "ai_narrative",
+            "verification_method": "passive_observation",
             "category": "reporting",
             "target": target,
             "evidence": narrative,
@@ -178,14 +180,29 @@ class AINarrativeReporter:
         # 3. Remediation Narrative
         remediation_paragraphs = []
         for cat, _ in top_categories:
+            if cat == "supply-chain":
+                has_actionable_sc = any(
+                    str(f.get("category", "")).lower() == "supply-chain"
+                    and str(f.get("severity", "")).lower() in ("critical", "high", "medium")
+                    and str(f.get("id", "")).upper() != "SC-SECRET-GOOGLE-PUBLIC-API-KEY"
+                    for f in eval_findings
+                )
+                if not has_actionable_sc:
+                    continue
             if cat in _REMEDIATION_NARRATIVES:
                 remediation_paragraphs.append(_REMEDIATION_NARRATIVES[cat])
 
         if not remediation_paragraphs:
             remediation_paragraphs.append(
-                "Address critical and high severity findings immediately. "
-                "Establish a routine vulnerability management process to ensure "
-                "continuous security posture improvement."
+                "No critical or high-severity vulnerabilities were confirmed. "
+                "Review medium/low hardening recommendations and maintain routine "
+                "security posture monitoring."
+                if critical_count == 0 and high_count == 0
+                else (
+                    "Address critical and high severity findings immediately. "
+                    "Establish a routine vulnerability management process to ensure "
+                    "continuous security posture improvement."
+                )
             )
 
         return f"{intro}\n\n{prioritization}\n\n" + "\n\n".join(remediation_paragraphs)

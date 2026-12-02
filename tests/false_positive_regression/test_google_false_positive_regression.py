@@ -474,3 +474,122 @@ async def test_js_analyzer_rejects_empty_quote_multi_statement_password_match():
     pwd_secrets = [s for s in secrets if "password" in s.get("title", "").lower()]
     assert len(pwd_secrets) == 0, f"False positive password disclosure in js_analyzer: {pwd_secrets}"
 
+
+# ── 9. Report Audit Fixes (Google.com Report Bugs & False Findings) ───────────
+
+def test_supply_chain_google_key_context_and_no_duplicate():
+    """AIzaSy keys without Gemini/Vertex context must map only to Low Public API Key, never duplicate or medium AI key."""
+    analyzer = SupplyChainAnalyzer(http=MagicMock(spec=RobustHTTPClient))
+
+    public_js = 'window.__init = { apiKey: "AIzaSyBwQcjgmXUAsw5r4FZXO5t8_EZ_aUm_TGE" };'
+    findings_pub = analyzer._scan_for_secrets(public_js, "https://www.google.com")
+    assert len(findings_pub) == 1
+    assert findings_pub[0]["id"] == "SC-SECRET-GOOGLE-PUBLIC-API-KEY"
+    assert findings_pub[0]["severity"] == "low"
+    assert findings_pub[0]["verification_method"] == "passive_observation"
+
+    gemini_js = 'const gemini = new GoogleGenerativeAI("AIzaSyBwQcjgmXUAsw5r4FZXO5t8_EZ_aUm_TGE");'
+    findings_ai = analyzer._scan_for_secrets(gemini_js, "https://example.com")
+    assert len(findings_ai) == 1
+    assert findings_ai[0]["id"] == "SC-SECRET-GOOGLE-AI-API-KEY"
+    assert findings_ai[0]["severity"] == "medium"
+
+
+def test_postprocess_deduplicates_cross_module_public_google_keys():
+    """Cross-module JS-PUBLIC-IDENTIFIER and SC-SECRET-GOOGLE-PUBLIC-API-KEY on the same host collapse to one."""
+    from phantomscan.postprocess import deduplicate_findings
+
+    deduped = deduplicate_findings([
+        {
+            "id": "JS-PUBLIC-IDENTIFIER",
+            "title": "Public Google Client API Key Disclosed in Client-Side JavaScript",
+            "severity": "low",
+            "target": "https://www.google.com/xjs/_/js/bundle.js",
+            "evidence": "Snippet: ...AIzaSyBw***...",
+        },
+        {
+            "id": "SC-SECRET-GOOGLE-PUBLIC-API-KEY",
+            "title": "Google Public API Key Exposed in JavaScript",
+            "severity": "low",
+            "target": "https://www.google.com",
+            "evidence": "Sample: AIza****_TGE",
+        },
+    ])
+    assert len(deduped) == 1
+
+
+def test_compliance_does_not_fail_pci_34_on_public_client_api_key():
+    """Public browser API keys must not trigger PCI DSS 3.4 Protect Stored Data failure."""
+    reporter = ComplianceReporter()
+    comp = reporter.generate_compliance_report([
+        {
+            "id": "JS-PUBLIC-IDENTIFIER",
+            "title": "Public Google Client API Key Disclosed in Client-Side JavaScript",
+            "severity": "low",
+            "category": "web",
+        },
+        {
+            "id": "SC-SECRET-GOOGLE-PUBLIC-API-KEY",
+            "title": "Google Public API Key Exposed in JavaScript",
+            "severity": "low",
+            "category": "supply-chain",
+        },
+    ], "https://www.google.com/")
+    pci = next(c for c in comp if c["id"] == "COMPLIANCE-PCIDSS")
+    assert "3.4: Protect Stored Data — PASS" in pci["evidence"]
+
+
+@pytest.mark.asyncio
+async def test_js_analyzer_truncates_oversized_bundle_urls_and_sets_passive_vm():
+    """Very long bundle URLs must be truncated in target/evidence and marked passive_observation."""
+    http = MagicMock(spec=RobustHTTPClient)
+    long_url = "https://www.google.com/xjs/_/js/" + ("A" * 1500) + "/m=csi"
+    bundle_resp = MagicMock(spec=HTTPResult)
+    bundle_resp.status = 200
+    bundle_resp.body = b'var k="AIzaSyBwQcjgmXUAsw5r4FZXO5t8_EZ_aUm_TGE";'
+    bundle_resp.headers = {"content-type": "application/javascript"}
+    bundle_resp.text.return_value = 'var k="AIzaSyBwQcjgmXUAsw5r4FZXO5t8_EZ_aUm_TGE";'
+    http.get = AsyncMock(return_value=bundle_resp)
+
+    extractor = JSRouteExtractor(http=http)
+    html = f'<html><script src="{long_url}"></script></html>'
+    _, _, secrets = await extractor.analyze("https://www.google.com", html)
+    assert len(secrets) == 1
+    assert len(secrets[0]["target"]) <= 200
+    assert secrets[0]["target"].endswith("...")
+    assert secrets[0]["verification_method"] == "passive_observation"
+
+
+def test_headers_passive_verification_and_report_only_csp_note():
+    """SECURITY-HEADERS-GROUPED must use passive_observation and note Content-Security-Policy-Report-Only."""
+    from phantomscan.recon import analyze_security_headers
+
+    findings = analyze_security_headers(
+        "https://www.google.com/",
+        {
+            "content-security-policy-report-only": "object-src 'none';",
+            "x-frame-options": "SAMEORIGIN",
+            "permissions-policy": "unload=()",
+        },
+    )
+    assert len(findings) == 1
+    assert findings[0].verification_method == "passive_observation"
+    assert "Content-Security-Policy-Report-Only" in findings[0].evidence
+
+
+def test_ai_narrative_skips_secret_rotation_warning_for_low_public_keys():
+    """AINarrativeReporter must not warn to revoke/rotate secrets when only a low public client key exists."""
+    narr = AINarrativeReporter().generate_narrative(
+        [
+            {
+                "id": "SC-SECRET-GOOGLE-PUBLIC-API-KEY",
+                "title": "Google Public API Key Exposed in JavaScript",
+                "severity": "low",
+                "category": "supply-chain",
+            },
+        ],
+        "https://www.google.com/",
+    )
+    assert "Revoke and rotate" not in narr
+
+

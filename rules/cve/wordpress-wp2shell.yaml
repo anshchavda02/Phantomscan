@@ -1,0 +1,32 @@
+id: wordpress-wp2shell-rce
+info:
+  name: WordPress Core wp2shell Pre-Auth RCE Chain (CVE-2026-63030 / CVE-2026-60137)
+  author: phantomscan
+  severity: critical
+  description: Vulnerable WordPress Core versions (6.8.0-6.8.5, 6.9.0-6.9.4, 7.0.0-7.0.1) are exposed to REST API batch-route confusion (CVE-2026-63030) and WP_Query SQL injection (CVE-2026-60137).
+  tags: cve,rce,wordpress,wp2shell,critical
+  reference:
+    - https://nvd.nist.gov/vuln/detail/CVE-2026-63030
+    - https://nvd.nist.gov/vuln/detail/CVE-2026-60137
+  metadata:
+    cve-id: CVE-2026-63030
+    cvss-score: 9.8
+
+requests:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+      - "{{BaseURL}}/feed/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: regex
+        part: body
+        regex:
+          - "(?i)<meta[^>]+name=[\"']generator[\"'][^>]+content=[\"']WordPress\\s+(?:6\\.8\\.[0-5]|6\\.9\\.[0-4]|7\\.0\\.[01])\\b"
+      - type: regex
+        negative: true
+        part: body
+        regex:
+          - "(?i)WordPress\\s+(?:6\\.8\\.(?:[6-9]|[1-9][0-9])|6\\.9\\.(?:[5-9]|[1-9][0-9])|7\\.0\\.(?:[2-9]|[1-9][0-9])|7\\.[1-9]\\.)"

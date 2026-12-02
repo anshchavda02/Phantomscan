@@ -19,7 +19,7 @@ def test_package_exports_main_callable():
     assert hasattr(phantomscan, "main")
     assert callable(phantomscan.main)
     assert hasattr(phantomscan, "__version__")
-    assert phantomscan.__version__ == "2.3.0"
+    assert phantomscan.__version__ == "2.4.0"
 
 
 def test_phantomscan_main_module_execution():

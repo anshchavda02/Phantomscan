@@ -1063,20 +1063,30 @@ async def scan_one(
                 final_findings.append(gated_pf)
     comp_rep = ComplianceReporter()
     comp_findings = comp_rep.generate_compliance_report(final_findings, effective_url)
-    final_findings.extend(comp_findings)
+    for cf in comp_findings:
+        if isinstance(cf, dict):
+            cf.setdefault("module", "compliance")
+            cf.setdefault("verification_method", "passive_observation")
+            gated_cf = gate_finding(cf)
+            if gated_cf:
+                final_findings.append(gated_cf)
 
     narr_rep = AINarrativeReporter()
     narr_text = narr_rep.generate_narrative(final_findings, effective_url)
-    final_findings.append({
+    gated_narr = gate_finding({
         "id": "AI-NARRATIVE-SUMMARY",
         "title": "Executive Summary & Remediation Narrative",
         "severity": "info",
         "confidence": "high",
+        "module": "ai_narrative",
+        "verification_method": "passive_observation",
         "category": "reporting",
         "target": effective_url,
         "evidence": narr_text,
         "recommendation": "Distribute this narrative to technical leadership.",
     })
+    if gated_narr:
+        final_findings.append(gated_narr)
 
     # ENFORCE ORDER: FindingGate -> FP PostProcessor -> Score Engine
     assert_pipeline_order(pipeline_state)

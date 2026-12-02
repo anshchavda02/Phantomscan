@@ -211,10 +211,40 @@ class SensitivePathScanner:
             "verify_type": "contains_any",
         },
         {
+            "path": "/.env.staging",
+            "severity": "Critical",
+            "verify_body": [r"^[A-Z][A-Z0-9_]{1,}=[^\r\n]+"],
+            "verify_type": "contains_any",
+        },
+        {
+            "path": "/.npmrc",
+            "severity": "High",
+            "verify_body": ["_authToken=", "//registry.npmjs.org/:_authToken", "always-auth="],
+            "verify_type": "contains_any",
+        },
+        {
+            "path": "/.mcp.json",
+            "severity": "Critical",
+            "verify_body": ['"mcpServers"', '"command"'],
+            "verify_type": "contains_all",
+        },
+        {
+            "path": "/.well-known/mcp.json",
+            "severity": "High",
+            "verify_body": ['"mcpVersion"', '"protocolVersion"', '"serverInfo"', '"mcpServers"'],
+            "verify_type": "contains_any",
+        },
+        {
             "path": "/docker-compose.yml",
             "severity": "High",
             "verify_body": ["version:", "services:", "image:"],
             "verify_type": "contains_all",
+        },
+        {
+            "path": "/docker-compose.override.yml",
+            "severity": "High",
+            "verify_body": ["services:", "image:", "environment:"],
+            "verify_type": "contains_any",
         },
         {
             "path": "/storage/logs/laravel.log",
