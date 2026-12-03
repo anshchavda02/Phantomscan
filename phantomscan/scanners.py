@@ -63,22 +63,36 @@ async def scan_ports(target: Target, ports_spec: str, logger: logging.Logger) ->
     results = [item for item in await asyncio.gather(*(one(port) for port in ports)) if item]
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     findings: list[Finding] = []
-    for result in results:
-        port = int(result["port"])
-        if port in RISKY_PORTS:
-            severity, note = RISKY_PORTS[port]
-            findings.append(
-                Finding(
-                    id=f"OPEN-RISKY-PORT-{port}",
-                    title="Risk-sensitive service is reachable",
-                    severity=severity,  # type: ignore[arg-type]
-                    confidence="high",
-                    category="network",
-                    target=target.host,
-                    evidence=f"TCP {port} open. Service={result['service']}. Banner={result.get('banner') or 'none'}",
-                    recommendation=f"{note} Restrict exposure to trusted networks and verify patch/authentication state.",
+    # Skip risky-port alerts when >15 open ports report empty banners (firewall/LB tarpit)
+    is_tarpit = len(results) > 15 and (sum(1 for r in results if not str(r.get("banner", "")).strip()) * 100 >= len(results) * 80)
+    if not is_tarpit:
+        for result in results:
+            port = int(result["port"])
+            if port in RISKY_PORTS:
+                severity, note = RISKY_PORTS[port]
+                banner_str = str(result.get("banner") or "")
+                banner_low = banner_str.lower()
+                auth_required = (
+                    "-noauth" in banner_low
+                    or "authentication required" in banner_low
+                    or banner_low.startswith(("http/1.1 401", "http/1.0 401", "http/1.1 403", "http/1.0 403"))
                 )
-            )
+                findings.append(
+                    Finding(
+                        id=f"OPEN-RISKY-PORT-{port}",
+                        title="Risk-sensitive service is reachable",
+                        severity="info" if auth_required else severity,  # type: ignore[arg-type]
+                        confidence="high",
+                        category="network",
+                        target=target.host,
+                        evidence=f"TCP {port} open. Service={result['service']}. Banner={banner_str or 'none'}",
+                        recommendation=(
+                            f"Port {port} responded with an authentication challenge/denial. Restrict access to trusted networks only."
+                            if auth_required
+                            else f"{note} Restrict exposure to trusted networks and verify patch/authentication state."
+                        ),
+                    )
+                )
     logger.info("Port scan complete: %s open ports in %sms", len(results), elapsed_ms)
     return [
         Observation("open_tcp_ports", [item["port"] for item in results], "python-portscan"),

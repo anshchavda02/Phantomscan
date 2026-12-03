@@ -14,6 +14,17 @@ if ($env:PYTHONPATH) {
     $env:PYTHONPATH = "$Root;$ModulesDir"
 }
 
+# Automatically use pure-Python aiohttp/websockets mode when Windows Smart App Control is enforced
+try {
+    $ciPolicy = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
+    if ($ciPolicy -and $ciPolicy.VerifiedAndReputablePolicyState -eq 1) {
+        $env:AIOHTTP_NO_EXTENSIONS = "1"
+        $env:YARL_NO_EXTENSIONS = "1"
+        $env:MULTIDICT_NO_EXTENSIONS = "1"
+        $env:PROPCACHE_NO_EXTENSIONS = "1"
+    }
+} catch {}
+
 $VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
 $Python = if (Test-Path -LiteralPath $VenvPython) { $VenvPython } else { "python" }
 $Cli = Join-Path $Root "phantomscan.py"

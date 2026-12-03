@@ -24,6 +24,10 @@ _MODULES_DIR = _ROOT_DIR / "modules"
 if _MODULES_DIR.exists() and str(_MODULES_DIR) not in sys.path:
     sys.path.insert(1, str(_MODULES_DIR))
 
+from phantomscan.runtime_env import configure_windows_runtime
+
+configure_windows_runtime()
+
 import hashlib
 
 logger = logging.getLogger("phantomscan")

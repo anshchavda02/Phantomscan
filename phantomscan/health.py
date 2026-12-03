@@ -67,20 +67,24 @@ class EngineHealthChecker:
 
         results: dict[str, EngineStatus] = {}
 
+        from phantomscan.runtime_env import should_skip_native_binary
+
         go_bin = self._root / "engines" / "go" / "bin" / f"phantomscan-go{_exe}"
+        go_skip = should_skip_native_binary(go_bin) if go_bin.exists() else None
         results["go_scanner"] = EngineStatus(
             name="Go Port Scanner",
-            available=go_bin.exists(),
+            available=go_bin.exists() and not go_skip,
             critical=False,
-            detail=str(go_bin) if go_bin.exists() else f"Binary missing: {go_bin}",
+            detail=go_skip if go_skip else (str(go_bin) if go_bin.exists() else f"Binary missing: {go_bin}"),
         )
 
         rust_bin = self._root / "engines" / "rust" / "target" / "release" / f"phantomscan-rust{_exe}"
+        rust_skip = should_skip_native_binary(rust_bin) if rust_bin.exists() else None
         results["rust_tls"] = EngineStatus(
             name="Rust TLS Inspector",
-            available=rust_bin.exists(),
+            available=rust_bin.exists() and not rust_skip,
             critical=False,
-            detail=str(rust_bin) if rust_bin.exists() else f"Binary missing: {rust_bin}",
+            detail=rust_skip if rust_skip else (str(rust_bin) if rust_bin.exists() else f"Binary missing: {rust_bin}"),
         )
 
         node_result = await self._check_node()

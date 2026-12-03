@@ -7,6 +7,12 @@ from typing import Any
 
 __version__ = "2.4.0"
 
+# Configure Windows Smart App Control pure-Python runtime guards as soon as
+# any submodule is imported (before aiohttp/websockets are loaded).
+from phantomscan.runtime_env import configure_windows_runtime
+
+configure_windows_runtime()
+
 
 def main(*args: Any, **kwargs: Any) -> Any:
     """Forward execution to the main CLI orchestrator."""
@@ -16,6 +22,8 @@ def main(*args: Any, **kwargs: Any) -> Any:
     modules_dir = root_dir / "modules"
     if modules_dir.exists() and str(modules_dir) not in sys.path:
         sys.path.insert(1, str(modules_dir))
+
+    configure_windows_runtime()
 
     import importlib.util
     cli_path = root_dir / "phantomscan.py"

@@ -10,6 +10,7 @@ import shutil
 from typing import Any
 
 from .models import EngineResult
+from .runtime_env import should_skip_native_binary
 from .scope import Target
 
 
@@ -29,6 +30,10 @@ async def run_engine(command: list[str], request: dict[str, Any], engine: str, t
         return EngineResult.skipped(engine, target_host, f"engine binary missing: {executable}")
     elif not os.access(executable, os.X_OK):
         return EngineResult.skipped(engine, target_host, f"engine binary is not executable: {executable}")
+
+    skip_reason = should_skip_native_binary(command[0])
+    if skip_reason:
+        return EngineResult.skipped(engine, target_host, skip_reason)
 
     try:
         proc = await asyncio.create_subprocess_exec(
