@@ -112,12 +112,18 @@ class SQLiDetector:
         findings: list[dict[str, Any]] = []
         target = base_url.rstrip("/")
 
-        targets = extract_injection_targets(observations, target, max_targets=40)
+        targets = extract_injection_targets(observations, target, max_targets=25)
+        module_timeout = float(kwargs.get("module_timeout", 60.0) or 60.0)
+        deadline = time.perf_counter() + max(8.0, module_timeout * 0.75)
         sem = asyncio.Semaphore(10)
 
         async def test_one(inj_target: InjectionTarget) -> list[dict[str, Any]]:
             res: list[dict[str, Any]] = []
+            if time.perf_counter() >= deadline:
+                return res
             async with sem:
+                if time.perf_counter() >= deadline:
+                    return res
                 # 0. Form-based Authentication Bypass Detection
                 if inj_target.target_type == "form" and any(
                     kw in inj_target.param_name.lower()
@@ -128,29 +134,31 @@ class SQLiDetector:
                         res.append(auth_finding)
                         return res
 
+                if time.perf_counter() >= deadline:
+                    return res
                 # 1. Error-based detection
                 error_finding = await self._test_error_based(
-                    inj_target, inj_target.param_name, inj_target.original_value
+                    inj_target, inj_target.param_name, inj_target.original_value, deadline=deadline
                 )
                 if error_finding:
                     res.append(error_finding)
-                else:
+                elif time.perf_counter() < deadline:
                     # 2. Boolean-based blind detection
                     boolean_finding = await self._test_boolean_blind(
                         inj_target, inj_target.param_name, inj_target.original_value
                     )
                     if boolean_finding:
                         res.append(boolean_finding)
-                    else:
+                    elif time.perf_counter() < deadline:
                         # 3. Time-based blind detection
                         time_finding = await self._test_time_based(
-                            inj_target, inj_target.param_name, inj_target.original_value
+                            inj_target, inj_target.param_name, inj_target.original_value, deadline=deadline
                         )
                         if time_finding:
                             res.append(time_finding)
             return res
 
-        tasks = [test_one(t) for t in targets[:40]]
+        tasks = [test_one(t) for t in targets[:25]]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for r in results:
             if isinstance(r, list):
@@ -300,7 +308,11 @@ class SQLiDetector:
     # ── Error-Based Detection ─────────────────────────────────────────────────
 
     async def _test_error_based(
-        self, target: InjectionTarget | str, param: str, original_value: str
+        self,
+        target: InjectionTarget | str,
+        param: str,
+        original_value: str,
+        deadline: float | None = None,
     ) -> Optional[dict[str, Any]]:
         """Test for error-based SQL injection with mandatory baseline comparison."""
         target_url = target.url if isinstance(target, InjectionTarget) else target
@@ -325,7 +337,7 @@ class SQLiDetector:
         # Step 3: Test each error-based payload (test up to 6 payloads per parameter)
         payloads_tested = 0
         for payload in ERROR_BASED_PAYLOADS:
-            if payloads_tested >= 6:
+            if payloads_tested >= 6 or (deadline is not None and time.perf_counter() >= deadline):
                 break
             payloads_tested += 1
             response = await self._send_request(target, param, payload)
@@ -393,7 +405,11 @@ class SQLiDetector:
     # ── Time-Based Blind Detection ────────────────────────────────────────────
 
     async def _test_time_based(
-        self, target: InjectionTarget | str, param: str, original_value: str
+        self,
+        target: InjectionTarget | str,
+        param: str,
+        original_value: str,
+        deadline: float | None = None,
     ) -> Optional[dict[str, Any]]:
         """Test for time-based blind SQL injection with statistical baseline."""
         target_url = target.url if isinstance(target, InjectionTarget) else target
@@ -401,6 +417,8 @@ class SQLiDetector:
         # Take 3 baseline timing samples to establish normal variance
         baseline_times: list[float] = []
         for _ in range(3):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             t0 = time.perf_counter()
             resp = await self._send_request(target, param, original_value)
             elapsed = time.perf_counter() - t0
@@ -424,10 +442,14 @@ class SQLiDetector:
 
         # Test time-based payloads — require 2 independent reproductions
         for payload in TIME_BASED_PAYLOADS:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             confirmations = 0
             attempt_details: list[str] = []
 
             for attempt in range(2):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
                 t0 = time.perf_counter()
                 resp = await self._send_request(
                     target, param, payload, timeout_seconds=request_timeout

@@ -9,6 +9,7 @@ Checks performed:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import dns.asyncresolver
@@ -208,11 +209,28 @@ async def analyze_email(
         )
     log.info("DMARC for %s: %s", domain, dmarc_record or "missing")
 
-    # ── DKIM (best-effort — we can't enumerate selectors) ────────────────────
-    dkim_name = f"_domainkey.{domain}"
-    dkim_records = await _resolve_txt(resolver, dkim_name)
-    observations.append(Observation("dkim_present", bool(dkim_records), "email"))
-    if not dkim_records:
-        log.debug("DKIM _domainkey check returned nothing for %s (selectors not known)", domain)
+    # ── DKIM (probe _domainkey parent + common public selectors) ─────────────
+    common_selectors = (
+        "google", "20230601", "20210112", "default", "selector1",
+        "selector2", "k1", "dkim", "mail", "s1", "s2",
+    )
+    dkim_candidates = [f"_domainkey.{domain}"] + [
+        f"{sel}._domainkey.{domain}" for sel in common_selectors
+    ]
+    dkim_results = await asyncio.gather(
+        *(_resolve_txt(resolver, qname) for qname in dkim_candidates),
+        return_exceptions=True,
+    )
+    dkim_found = False
+    for qname, recs in zip(dkim_candidates, dkim_results):
+        if isinstance(recs, list) and recs:
+            if qname.startswith("_domainkey.") or any(
+                "dkim1" in r.lower() or "p=" in r.lower() for r in recs
+            ):
+                dkim_found = True
+                break
+    observations.append(Observation("dkim_present", dkim_found, "email"))
+    if not dkim_found:
+        log.debug("DKIM check returned no records across common selectors for %s", domain)
 
     return observations, findings

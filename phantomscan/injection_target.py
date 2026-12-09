@@ -67,6 +67,24 @@ def extract_injection_targets(
             "__eventvalidation",
             "__eventtarget",
             "__eventargument",
+            # Pure tracking / locale / marketing params that generate noise and timeouts
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+            "utm_term",
+            "utm_content",
+            "fbclid",
+            "gclid",
+            "ved",
+            "sig",
+            "ei",
+            "sxsrf",
+            "ictx",
+            "subid",
+            "sa",
+            "hl",
+            "gl",
+            "fg",
         }:
             return
 

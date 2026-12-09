@@ -17,7 +17,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from phantomscan.http_client import RobustHTTPClient
 from phantomscan.models import Observation
@@ -162,6 +162,39 @@ class WebCrawler:
         self.max_pages = max_pages
         self.max_depth = max_depth
         self._visited: set[str] = set()
+        self._visited_param_shapes: dict[tuple[str, str, tuple[str, ...]], int] = {}
+        self._seen_param_shapes: dict[tuple[str, str, tuple[str, ...]], int] = {}
+        self._seen_form_sigs: set[tuple[str, str, tuple[str, ...]]] = set()
+
+    @staticmethod
+    def _param_shape(url: str) -> tuple[str, str, tuple[str, ...]] | None:
+        parsed = urlparse(url)
+        if not parsed.query:
+            return None
+        keys = tuple(sorted(parse_qs(parsed.query, keep_blank_values=True).keys()))
+        return (parsed.netloc.lower(), parsed.path or "/", keys)
+
+    def _add_parameterized_url(self, result: CrawlResult, url: str) -> None:
+        if "?" not in url or url in result.parameterized_urls:
+            return
+        shape = self._param_shape(url)
+        if shape is not None:
+            count = self._seen_param_shapes.get(shape, 0)
+            if count >= 2:
+                return
+            self._seen_param_shapes[shape] = count + 1
+        result.parameterized_urls.append(url)
+
+    def _add_forms_deduped(self, result: CrawlResult, forms: list[DiscoveredForm]) -> None:
+        for form in forms:
+            sig = (
+                form.action,
+                form.method.upper(),
+                tuple(sorted(f.name for f in form.fields if f.name)),
+            )
+            if sig not in self._seen_form_sigs:
+                self._seen_form_sigs.add(sig)
+                result.forms.append(form)
 
     async def crawl(
         self,
@@ -169,6 +202,9 @@ class WebCrawler:
         seed_urls: list[str] | None = None,
     ) -> CrawlResult:
         """Crawl *base_url* and return discovered links, forms, and APIs."""
+        self._visited_param_shapes.clear()
+        self._seen_param_shapes.clear()
+        self._seen_form_sigs.clear()
         result = CrawlResult()
         base = base_url.rstrip("/")
         parsed_base = urlparse(base)
@@ -189,8 +225,7 @@ class WebCrawler:
             if ep_url:
                 if ep_url not in result.urls:
                     result.urls.append(ep_url)
-                if "?" in ep_url and ep_url not in result.parameterized_urls:
-                    result.parameterized_urls.append(ep_url)
+                self._add_parameterized_url(result, ep_url)
                 ct = str(ep.get("content_type", "")).lower()
                 norm = ep_url.split("#")[0].rstrip("/")
                 if ("html" in ct or "text" in ct) and norm not in self._visited and len(self._visited) < self.max_pages:
@@ -198,9 +233,8 @@ class WebCrawler:
 
         # Phase 3: Extract parameterized URLs
         for url in result.urls:
-            parsed = urlparse(url)
-            if parsed.query and url not in result.parameterized_urls:
-                result.parameterized_urls.append(url)
+            if urlparse(url).query:
+                self._add_parameterized_url(result, url)
 
         logger.info(
             "Crawl complete: %d URLs, %d forms, %d API endpoints, %d parameterized",
@@ -223,10 +257,16 @@ class WebCrawler:
         if len(self._visited) >= self.max_pages:
             return
 
-        # Normalize URL for dedup
+        # Normalize URL for dedup and avoid crawling dozens of identical query templates
         normalized = url.split("#")[0].rstrip("/")
         if normalized in self._visited:
             return
+        shape = self._param_shape(normalized)
+        if shape is not None:
+            shape_count = self._visited_param_shapes.get(shape, 0)
+            if shape_count >= 2:
+                return
+            self._visited_param_shapes[shape] = shape_count + 1
         self._visited.add(normalized)
 
         import aiohttp as _aiohttp
@@ -250,26 +290,25 @@ class WebCrawler:
         body = resp.text()
         if url not in result.urls:
             result.urls.append(url)
-        parsed_current = urlparse(url)
-        if parsed_current.query and url not in result.parameterized_urls:
-            result.parameterized_urls.append(url)
+        if urlparse(url).query:
+            self._add_parameterized_url(result, url)
 
         # Extract links
         links = self._extract_links(body, url, allowed_netloc)
         for link in links:
             if link not in result.urls:
                 result.urls.append(link)
-            if "?" in link and link not in result.parameterized_urls:
-                result.parameterized_urls.append(link)
+            if "?" in link:
+                self._add_parameterized_url(result, link)
 
-        # Extract forms
+        # Extract forms (deduplicated across regional/mirror pages)
         forms = self._extract_forms(body, url)
-        result.forms.extend(forms)
+        self._add_forms_deduped(result, forms)
         for f in forms:
             if f.action and f.action not in result.urls:
                 result.urls.append(f.action)
-            if f.action and "?" in f.action and f.action not in result.parameterized_urls:
-                result.parameterized_urls.append(f.action)
+            if f.action and "?" in f.action:
+                self._add_parameterized_url(result, f.action)
 
         # Recurse into discovered links
         tasks = []

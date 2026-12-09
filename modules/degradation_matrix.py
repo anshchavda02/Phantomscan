@@ -86,11 +86,13 @@ _SEVERITY_ICONS: dict[str, str] = {
 
 def build_health_status(
     engine_statuses: dict[str, bool],
+    engine_details: dict[str, str] | None = None,
 ) -> list[tuple[str, DegradationEntry, bool]]:
     """Match engine availability to degradation entries.
 
     Returns a list of ``(matrix_key, entry, is_triggered)`` tuples.
     """
+    details = engine_details or {}
     status_map = {
         "go_scanner_binary_missing": not engine_statuses.get("go_scanner", False),
         "rust_ssl_binary_missing": not engine_statuses.get("rust_tls", False),
@@ -99,10 +101,32 @@ def build_health_status(
         "no_internet_connectivity": not engine_statuses.get("internet", True),
         "nvd_api_down": not engine_statuses.get("nvd_api", True),
     }
+    detail_key_map = {
+        "go_scanner_binary_missing": "go_scanner",
+        "rust_ssl_binary_missing": "rust_tls",
+        "nodejs_unavailable": "nodejs",
+    }
     results = []
     for key, entry in DEGRADATION_MATRIX.items():
         triggered = status_map.get(key, False)
-        results.append((key, entry, triggered))
+        effective_entry = entry
+        if triggered and key in detail_key_map:
+            detail_text = details.get(detail_key_map[key], "")
+            if "Smart App Control" in detail_text:
+                label = (
+                    "Go scanner binary blocked by Windows Smart App Control (unsigned)"
+                    if key == "go_scanner_binary_missing"
+                    else "Rust TLS binary blocked by Windows Smart App Control (unsigned)"
+                    if key == "rust_ssl_binary_missing"
+                    else entry.condition
+                )
+                effective_entry = DegradationEntry(
+                    condition=label,
+                    fallback=entry.fallback,
+                    impact=entry.impact,
+                    severity=entry.severity,
+                )
+        results.append((key, effective_entry, triggered))
     return results
 
 
@@ -119,13 +143,14 @@ _COMPONENT_NAMES: dict[str, str] = {
 def print_degradation_table(
     engine_statuses: dict[str, bool],
     console: Console | None = None,
+    engine_details: dict[str, str] | None = None,
 ) -> list[str]:
     """Print a clear startup table showing component status and fallbacks.
 
     Returns a list of warning/info messages for structured logging.
     """
     console = console or Console()
-    statuses = build_health_status(engine_statuses)
+    statuses = build_health_status(engine_statuses, engine_details=engine_details)
 
     table = Table(
         title="[bold cyan]Component Status & Fallbacks[/]",

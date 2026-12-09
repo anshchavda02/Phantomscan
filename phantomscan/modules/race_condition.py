@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from phantomscan.http_client import RobustHTTPClient
@@ -39,8 +40,12 @@ class RaceConditionDetector:
         findings: list[dict[str, Any]] = []
         target = base_url.rstrip("/")
         endpoints = self._find_race_endpoints(target, observations)
+        module_timeout = float(kwargs.get("module_timeout", 30.0) or 30.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.75)
 
-        for url in endpoints[:10]:
+        for url in endpoints[:6]:
+            if time.perf_counter() >= deadline:
+                break
             result = await self._test_race(url, effective_concurrent)
             if result:
                 findings.append(result)

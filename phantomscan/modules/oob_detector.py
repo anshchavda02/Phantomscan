@@ -59,12 +59,14 @@ class OOBDetector:
 
         # Gather injectable parameters from observations
         params = self._extract_params(observations)
+        module_timeout = float(kwargs.get("module_timeout", 35.0) or 35.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.78)
 
-        # Run blind tests concurrently
+        # Run blind tests concurrently within soft budget
         tasks = [
             self._test_blind_sqli(target, params),
-            self._test_blind_ssrf(target, params),
-            self._test_blind_cmdi(target, params),
+            self._test_blind_ssrf(target, params, deadline=deadline),
+            self._test_blind_cmdi(target, params, deadline=deadline),
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
@@ -89,46 +91,55 @@ class OOBDetector:
     # ── Blind SSRF via OOB ───────────────────────────────────────────────────
 
     async def _test_blind_ssrf(
-        self, target: str, params: list[dict[str, Any]]
+        self, target: str, params: list[dict[str, Any]], deadline: float | None = None
     ) -> list[dict[str, Any]]:
         findings: list[dict[str, Any]] = []
         url_params = [
             p for p in params
             if p.get("name", "").lower() in _URL_PARAM_NAMES
         ]
+        if not url_params:
+            return findings
 
-        for param_info in url_params[:10]:
+        sent: list[tuple[str, str, str, str]] = []
+
+        async def _send_probe(param_info: dict[str, Any]) -> None:
+            if deadline is not None and time.perf_counter() >= deadline - 3.0:
+                return
             url = param_info.get("url", target)
             param_name = param_info.get("name", "url")
             uid, callback_url = oob_listener.generate_payload_url()
-
             try:
                 await self.http.get(
                     url, params={param_name: callback_url},
-                    allow_redirects=False,
-                    retries=1,
+                    allow_redirects=False, retries=1,
                 )
             except Exception:
                 pass
-
-            # Also try POST
             try:
                 await self.http.post(
                     url, json={param_name: callback_url},
-                    allow_redirects=False,
-                    retries=1,
+                    allow_redirects=False, retries=1,
                 )
             except Exception:
                 pass
+            sent.append((uid, url, param_name, callback_url))
 
-            hit = False
-            for _ in range(10):
-                await asyncio.sleep(0.5)
-                if oob_listener.check_hit(uid):
-                    hit = True
-                    break
+        await asyncio.gather(*(_send_probe(p) for p in url_params[:10]), return_exceptions=True)
 
-            if hit:
+        if not sent:
+            return findings
+
+        # Single shared poll window across all sent OOB probes
+        for _ in range(6):
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            if any(oob_listener.check_hit(uid) for uid, _, _, _ in sent):
+                break
+            await asyncio.sleep(0.4)
+
+        for uid, url, param_name, callback_url in sent:
+            if oob_listener.check_hit(uid):
                 findings.append({
                     "id": "BLIND-SSRF-OOB",
                     "title": "Blind SSRF Confirmed via OOB Callback",
@@ -154,14 +165,16 @@ class OOBDetector:
     # ── Blind Command Injection ──────────────────────────────────────────────
 
     async def _test_blind_cmdi(
-        self, target: str, params: list[dict[str, Any]]
+        self, target: str, params: list[dict[str, Any]], deadline: float | None = None
     ) -> list[dict[str, Any]]:
         import statistics as _stats
         from phantomscan.modules.waf_detector import is_waf_block_page
 
         findings: list[dict[str, Any]] = []
 
-        for param_info in params[:10]:
+        for param_info in params[:6]:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             url = param_info.get("url", target)
             if not url:
                 continue
@@ -170,6 +183,8 @@ class OOBDetector:
             # Establish 3-sample statistical baseline timing with a benign value
             baseline_times: list[float] = []
             for _ in range(3):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
                 try:
                     t0 = time.perf_counter()
                     resp = await self.http.get(
@@ -189,9 +204,13 @@ class OOBDetector:
             threshold = max(4.5, baseline_avg + 4.0 + baseline_stdev * 2)
 
             for payload in _BLIND_CMDI_PAYLOADS:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
                 confirmations = 0
                 last_elapsed = 0.0
                 for _attempt in range(2):
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        break
                     try:
                         t0 = time.perf_counter()
                         resp = await self.http.get(

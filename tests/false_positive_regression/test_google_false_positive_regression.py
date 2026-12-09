@@ -593,3 +593,177 @@ def test_ai_narrative_skips_secret_rotation_warning_for_low_public_keys():
     assert "Revoke and rotate" not in narr
 
 
+@pytest.mark.asyncio
+async def test_idor_ignores_google_authuser_and_boilerplate_html_diffs():
+    """Verify IDORDetector skips authuser=0 and static HTML diffs on public search forms."""
+    http = MagicMock(spec=RobustHTTPClient)
+
+    def _make_html(nonce: str, authuser: str) -> str:
+        return (
+            f"<html><head><script nonce='{nonce}'>/* nonces differ per request */</script></head>"
+            f"<body><form action='/advanced_search'><input name='q'/><a href='/prefs?authuser={authuser}'>Prefs</a></form>"
+            "<footer>Contact email, phone, address, account owner support center.</footer>"
+            + ("<div>help text padding</div>" * 20)
+            + "</body></html>"
+        )
+
+    async def mock_get(url, **kwargs):
+        resp = MagicMock(spec=HTTPResult)
+        resp.status = 200
+        resp.headers = {"content-type": "text/html; charset=utf-8"}
+        if "authuser=-1" in url or "authuser=1" in url:
+            body = _make_html("NONCE_B_CHANGED_1234567890", "-1")
+        else:
+            body = _make_html("NONCE_A_ORIGINAL_0987654321", "0")
+        resp.body = body.encode("utf-8")
+        resp.text.return_value = body
+        return resp
+
+    http.get = AsyncMock(side_effect=mock_get)
+
+    detector = IDORDetector(http=http)
+    obs = [{
+        "name": "discovered_urls",
+        "value": ["https://www.google.com/advanced_search?hl=en-IN&authuser=0"],
+    }]
+
+    findings = await detector.run("https://www.google.com", obs)
+    assert findings == [], f"False positive IDOR findings on authuser search page: {findings}"
+
+
+def test_web_crawler_deduplicates_parameter_templates_and_forms():
+    """WebCrawler must collapse hundreds of localized /setprefs?... URLs and identical forms."""
+    from phantomscan.web_crawler import CrawlResult, DiscoveredForm, FormField, WebCrawler
+
+    crawler = WebCrawler(http=MagicMock(spec=RobustHTTPClient))
+    res = CrawlResult()
+    for lang in ("en", "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa"):
+        crawler._add_parameterized_url(
+            res,
+            f"https://www.google.com/setprefs?sig=0_abc&hl={lang}&source=homepage&sa=X",
+        )
+    assert len(res.parameterized_urls) == 2
+
+    duplicate_forms = [
+        DiscoveredForm(
+            action="https://www.google.com/search",
+            method="GET",
+            fields=[FormField(name="q", field_type="text"), FormField(name="hl", field_type="hidden")],
+        )
+        for _ in range(15)
+    ]
+    crawler._add_forms_deduped(res, duplicate_forms)
+    assert len(res.forms) == 1
+
+
+@pytest.mark.asyncio
+async def test_email_security_detects_dkim_via_common_selector():
+    """analyze_email must probe common DKIM selectors rather than only bare _domainkey."""
+    from phantomscan import email_security
+    from phantomscan.scope import Target
+
+    async def fake_resolve_txt(resolver, qname: str):
+        if qname == "google.com":
+            return ["v=spf1 include:_spf.google.com ~all"]
+        if qname == "_dmarc.google.com":
+            return ["v=DMARC1; p=reject;"]
+        if qname == "20230601._domainkey.google.com":
+            return ["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]
+        return []
+
+    target = Target(original="google.com", scheme="https", host="google.com", port=443)
+    orig = email_security._resolve_txt
+    orig_mx = email_security._resolve_mx
+    email_security._resolve_txt = fake_resolve_txt
+    email_security._resolve_mx = AsyncMock(return_value=["smtp.google.com"])
+    try:
+        obs, _ = await email_security.analyze_email(target, MagicMock())
+    finally:
+        email_security._resolve_txt = orig
+        email_security._resolve_mx = orig_mx
+
+    dkim_obs = next(o for o in obs if o.name == "dkim_present")
+    assert dkim_obs.value is True
+
+
+def test_degradation_matrix_distinguishes_smart_app_control_block():
+    """Degradation table must not report 'binary not found' when skipped for Smart App Control."""
+    from modules.degradation_matrix import build_health_status
+
+    rows = build_health_status(
+        {"go_scanner": False, "rust_tls": False, "nodejs": True, "internet": True},
+        engine_details={
+            "go_scanner": "Skipped unsigned native binary 'phantomscan-go.exe' under Windows Smart App Control; using built-in pure-Python fallback",
+            "rust_tls": "Skipped unsigned native binary 'phantomscan-rust.exe' under Windows Smart App Control; using built-in pure-Python fallback",
+        },
+    )
+    conditions = {k: entry.condition for k, entry, _ in rows}
+    assert "Smart App Control" in conditions["go_scanner_binary_missing"]
+    assert "not found" not in conditions["go_scanner_binary_missing"].lower()
+    assert "Smart App Control" in conditions["rust_ssl_binary_missing"]
+    assert "not found" not in conditions["rust_ssl_binary_missing"].lower()
+
+
+def test_xss_context_ignores_bare_single_quote_in_double_quoted_attr_or_text():
+    """Bare single quotes reflected in HTML text or double-quoted attributes must not score High XSS."""
+    from phantomscan.modules.xss_scanner import _determine_context
+
+    double_attr_html = '<a href="https://www.google.com/imghp?hl=phantomscan\'xss">Images</a>'
+    sev1, ctx1 = _determine_context("phantomscan'xss", double_attr_html)
+    assert sev1 == "info", f"Expected info inside double-quoted attr, got {(sev1, ctx1)}"
+
+    plain_text_html = "<html><body><span>Language: phantomscan'xss</span></body></html>"
+    sev2, ctx2 = _determine_context("phantomscan'xss", plain_text_html)
+    assert sev2 == "info", f"Expected info in plain text, got {(sev2, ctx2)}"
+
+    single_attr_html = "<a href='https://example.com?q=phantomscan'xss'>Link</a>"
+    sev3, ctx3 = _determine_context("phantomscan'xss", single_attr_html)
+    assert sev3 == "high" and ctx3 == "html_attribute"
+
+    tag_body_html = "<html><body><div><phantomscan-xss-test></div></body></html>"
+    sev4, ctx4 = _determine_context("<phantomscan-xss-test>", tag_body_html)
+    assert sev4 == "high" and ctx4 == "html_body"
+
+
+@pytest.mark.asyncio
+async def test_idor_ignores_u_account_paths_and_minified_spa_script_bundles():
+    """Verify IDORDetector skips /u/0/ paths and ignores data-signal words inside minified <script> tags."""
+    http = MagicMock(spec=RobustHTTPClient)
+
+    def _spa_html(ver: str) -> str:
+        js_blob = (
+            f"var cfg={{nonce:'{ver}',fields:['email','phone','address','password','owner','account']}};"
+            * 50
+        )
+        return (
+            f"<html><head><title>Google for Nonprofits</title></head>"
+            f"<body><main><h1>Google for Nonprofits</h1><p>Eligibility info</p></main>"
+            f"<script>{js_blob}</script></body></html>"
+        )
+
+    async def mock_get(url, **kwargs):
+        resp = MagicMock(spec=HTTPResult)
+        resp.status = 200
+        resp.headers = {"content-type": "text/html; charset=utf-8"}
+        body = _spa_html("V1" if "/1/" in url else "V0")
+        resp.body = body.encode("utf-8")
+        resp.text.return_value = body
+        return resp
+
+    http.get = AsyncMock(side_effect=mock_get)
+
+    detector = IDORDetector(http=http)
+    obs = [{
+        "name": "discovered_urls",
+        "value": ["https://www.google.com/nonprofits/account/u/0/home"],
+    }]
+    findings = await detector.run("https://www.google.com", obs)
+    assert findings == [], f"False positive IDOR on /u/0/ SPA shell: {findings}"
+
+    # Direct check on _is_differential_data_leak if path wasn't filtered
+    assert not detector._is_differential_data_leak(_spa_html("V0"), _spa_html("V1"), False, "path_numeric")
+
+
+
+
+

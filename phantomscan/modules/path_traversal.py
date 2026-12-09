@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Optional
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
@@ -87,15 +88,19 @@ class PathTraversalScanner:
             # If no obvious file candidates, test first 8 targets
             candidates = all_targets[:8]
 
+        module_timeout = float(kwargs.get("module_timeout", 40.0) or 40.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.78)
         sem = asyncio.Semaphore(15)
 
         async def test_one(candidate: InjectionTarget) -> dict[str, Any] | None:
+            if time.perf_counter() >= deadline:
+                return None
             key = candidate.key
             if key in tested:
                 return None
             tested.add(key)
             async with sem:
-                return await self._test_traversal(candidate, candidate.param_name)
+                return await self._test_traversal(candidate, candidate.param_name, deadline=deadline)
 
         tasks = [test_one(c) for c in candidates[:12]]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -123,7 +128,7 @@ class PathTraversalScanner:
         return False
 
     async def _test_traversal(
-        self, target: InjectionTarget | str, param: str
+        self, target: InjectionTarget | str, param: str, deadline: float | None = None
     ) -> Optional[dict[str, Any]]:
         """Test a single parameter for directory traversal."""
         import aiohttp as _aiohttp
@@ -157,6 +162,8 @@ class PathTraversalScanner:
             return None
 
         for payload in TRAVERSAL_PAYLOADS:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             try:
                 if isinstance(target, InjectionTarget) and target.method == "POST":
                     form_data = dict(target.hidden_fields)

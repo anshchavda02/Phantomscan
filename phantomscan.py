@@ -422,7 +422,7 @@ async def scan_one(
         "Starting authorised scan target=%s profile=%s ports=%s", target.host, args.profile, getattr(args, "ports", "")
     )
     if not args.silent:
-        cprint(f"[*] PhantomScan v{__version__} — Authorised Use Only", "cyan")
+        cprint(f"[*] PhantomScan v{__version__} — Authorized Use Only", "cyan")
         cprint(f"[*] Target  : {target.host}", "cyan")
         cprint(f"[*] Profile : {args.profile}", "cyan")
         if args.profile == "deep":
@@ -1021,11 +1021,16 @@ async def scan_one(
         str(f.get("id", "")).startswith("CHAIN-") or str(f.get("id", "")).startswith("ATTACK-PATH-")
         for f in findings + suppressed_findings
     )
+    had_monitor_phase = any(
+        str(f.get("id", "")).startswith("MONITOR-")
+        for f in findings + suppressed_findings
+    )
     final_findings = [
         f for f in final_findings
         if not (
             str(f.get("id", "")).startswith("COMPLIANCE-")
             or str(f.get("id", "")).startswith("AI-NARRATIVE-")
+            or str(f.get("id", "")).startswith("MONITOR-")
             or (
                 had_chain_phase
                 and (
@@ -1035,6 +1040,22 @@ async def scan_one(
             )
         )
     ]
+    if had_monitor_phase:
+        from phantomscan.modules.continuous_monitor import ContinuousMonitor
+        mon_findings = await ContinuousMonitor().run(
+            base_url=effective_url,
+            observations=observations,
+            findings=list(final_findings),
+            baseline_path=getattr(args, "baseline", None),
+            webhook_url=getattr(args, "webhook", None),
+        )
+        for mf in mon_findings:
+            if isinstance(mf, dict):
+                mf.setdefault("module", "continuous_monitor")
+                mf.setdefault("verification_method", "passive_observation")
+                gated_mf = gate_finding(mf)
+                if gated_mf:
+                    final_findings.append(gated_mf)
     if had_chain_phase or args.advanced or args.profile in ACTIVE_PROFILES:
         refreshed_chains = VulnChainEngine().analyze_chains(final_findings)
         gated_chains: list[dict[str, Any]] = []
@@ -1203,7 +1224,8 @@ async def main_async() -> int:
         checker = EngineHealthChecker(root)
         health = await checker.check_all()
         engine_statuses = {k: v.available for k, v in health.engines.items()}
-        print_degradation_table(engine_statuses)
+        engine_details = {k: v.detail for k, v in health.engines.items()}
+        print_degradation_table(engine_statuses, engine_details=engine_details)
         return 0
 
     # Quick diagnostic: benchmark suite
@@ -1413,7 +1435,10 @@ async def main_async() -> int:
         engine_statuses = {
             k: v.available for k, v in health.engines.items()
         }
-        degradation_msgs = print_degradation_table(engine_statuses)
+        engine_details = {
+            k: v.detail for k, v in health.engines.items()
+        }
+        degradation_msgs = print_degradation_table(engine_statuses, engine_details=engine_details)
         args._degradation_msgs = degradation_msgs
         cprint("")  # blank line
     elif not args.silent:
@@ -1438,7 +1463,7 @@ async def main_async() -> int:
         for target in [t for t in targets if t.strip()]:
             async with governor.acquire_scan_slot():
                 governor.check_memory()
-                display = ScanProgressDisplay(target, silent=args.silent)
+                display = ScanProgressDisplay(target, silent=args.silent, console=console, profile=args.profile)
                 report = await display.run_with_progress(scan_one(args, target, root, cfg=cfg))
                 if report.get("duration", 0) < 5.0:
                     logging.warning(

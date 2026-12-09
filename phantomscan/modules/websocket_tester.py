@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -49,41 +50,55 @@ class WebSocketTester:
         scheme = "wss" if parsed.scheme == "https" else "ws"
 
         ws_endpoints = self._discover_ws_endpoints(host, scheme, observations)
+        module_timeout = float(kwargs.get("module_timeout", 30.0) or 30.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.78)
 
-        for ws_url in ws_endpoints[:5]:
-            origin_result = await self._test_origin_validation(ws_url)
+        async def _probe_ws(ws_url: str) -> list[dict[str, Any]]:
+            if time.perf_counter() >= deadline:
+                return []
+            ep_findings: list[dict[str, Any]] = []
+            connected, origin_result = await self._test_origin_validation(ws_url)
+            if not connected:
+                return []
             if origin_result:
-                findings.append(origin_result)
+                ep_findings.append(origin_result)
+            if time.perf_counter() < deadline:
+                xss_result = await self._test_xss_injection(ws_url)
+                if xss_result:
+                    ep_findings.append(xss_result)
+            if time.perf_counter() < deadline:
+                noauth_result = await self._test_no_auth(ws_url)
+                if noauth_result:
+                    ep_findings.append(noauth_result)
+            return ep_findings
 
-            xss_result = await self._test_xss_injection(ws_url)
-            if xss_result:
-                findings.append(xss_result)
-
-            noauth_result = await self._test_no_auth(ws_url)
-            if noauth_result:
-                findings.append(noauth_result)
+        results = await asyncio.gather(*(_probe_ws(u) for u in ws_endpoints[:5]), return_exceptions=True)
+        for item in results:
+            if isinstance(item, list):
+                findings.extend(item)
 
         return findings
 
-    async def _test_origin_validation(self, ws_url: str) -> dict[str, Any] | None:
+    async def _test_origin_validation(self, ws_url: str) -> tuple[bool, dict[str, Any] | None]:
         proxy = getattr(self.http, "proxy", None)
         auth_headers = dict(getattr(self.http, "_auth_headers", {}) or {})
         auth_headers["Origin"] = "https://evil.com"
         auth_cookies = dict(getattr(self.http, "_auth_cookies", {}) or {})
         try:
-            async with aiohttp.ClientSession(cookies=auth_cookies) as session:
+            connector = aiohttp.TCPConnector(ssl=False, resolver=aiohttp.ThreadedResolver())
+            async with aiohttp.ClientSession(connector=connector, cookies=auth_cookies) as session:
                 async with session.ws_connect(
                     ws_url,
                     headers=auth_headers,
                     proxy=proxy,
-                    timeout=aiohttp.ClientWSTimeout(ws_receive=8.0),
+                    timeout=aiohttp.ClientWSTimeout(ws_receive=4.0, ws_close=2.0),
                     ssl=False,
                 ) as ws:
                     await ws.send_str(json.dumps({"type": "ping"}))
                     try:
-                        msg = await asyncio.wait_for(ws.receive(), timeout=5)
+                        msg = await asyncio.wait_for(ws.receive(), timeout=3)
                         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
-                            return {
+                            return True, {
                                 "id": "WS-NO-ORIGIN-CHECK",
                                 "title": "WebSocket No Origin Validation",
                                 "severity": "medium",
@@ -105,10 +120,11 @@ class WebSocketTester:
                                 ],
                             }
                     except asyncio.TimeoutError:
-                        pass
+                        return True, None
+                    return True, None
         except Exception as exc:
             logger.debug("WS origin test failed for %s: %s", ws_url, exc)
-        return None
+        return False, None
 
     async def _test_xss_injection(self, ws_url: str) -> dict[str, Any] | None:
         proxy = getattr(self.http, "proxy", None)

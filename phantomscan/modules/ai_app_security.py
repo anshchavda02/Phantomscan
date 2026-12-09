@@ -2668,10 +2668,21 @@ class AIAppSecurityScanner:
             cred_checker.check(target),
             mcp_detector.scan(target),
         ]
-        sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
-        for r in sub_results:
-            if isinstance(r, list):
-                findings.extend(r)
+        module_timeout = float(kwargs.get("module_timeout", 45.0) or 45.0)
+        sub_budget = max(8.0, module_timeout * 0.72)
+        sub_objs = [asyncio.create_task(coro) for coro in sub_tasks]
+        done, pending = await asyncio.wait(sub_objs, timeout=sub_budget)
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for d_task in done:
+            try:
+                r = d_task.result()
+                if isinstance(r, list):
+                    findings.extend(r)
+            except Exception:
+                pass
 
         # ── Sub-scanner 11: System Prompt Leak Detector ─────────────────
         ai_endpoints_found = [

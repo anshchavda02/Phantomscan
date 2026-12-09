@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from typing import Any, Optional
 from urllib.parse import urlencode, urlparse, urlunparse
 
@@ -52,19 +53,23 @@ class SSTIDetector:
         target = base_url.rstrip("/")
         tested: set[str] = set()
 
-        targets = extract_injection_targets(observations, target, max_targets=40)
+        targets = extract_injection_targets(observations, target, max_targets=25)
+        module_timeout = float(kwargs.get("module_timeout", 40.0) or 40.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.75)
         sem = asyncio.Semaphore(15)
 
         async def test_one(inj_target: InjectionTarget) -> dict[str, Any] | None:
+            if time.perf_counter() >= deadline:
+                return None
             key = inj_target.key
             if key in tested:
                 return None
             tested.add(key)
 
             async with sem:
-                return await self._test_ssti(inj_target, inj_target.param_name, inj_target.original_value)
+                return await self._test_ssti(inj_target, inj_target.param_name, inj_target.original_value, deadline=deadline)
 
-        tasks = [test_one(t) for t in targets[:35]]
+        tasks = [test_one(t) for t in targets[:25]]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for r in results:
             if isinstance(r, dict):
@@ -107,7 +112,11 @@ class SSTIDetector:
             return resp.text(), resp.status, getattr(resp, "headers", {}) or {}, full_url
 
     async def _test_ssti(
-        self, target: InjectionTarget, param: str, original_value: str
+        self,
+        target: InjectionTarget,
+        param: str,
+        original_value: str,
+        deadline: float | None = None,
     ) -> Optional[dict[str, Any]]:
         import aiohttp as _aiohttp
         import re as _re
@@ -143,6 +152,8 @@ class SSTIDetector:
             return val in body
 
         for template_fmt, calc_type in SSTI_TEMPLATES:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             try:
                 # Generate unique multi-digit random operands (product: 5-6 digits)
                 a1 = random.randint(113, 987)

@@ -624,6 +624,7 @@ class PipelineDAG:
                             source_path=kwargs.get("source_path"),
                             check_slopsquatting=kwargs.get("check_slopsquatting", False),
                             cvss_min=kwargs.get("cvss_min", 0.0),
+                            module_timeout=module_timeout,
                         )
 
                     result = await asyncio.wait_for(coro, timeout=module_timeout)

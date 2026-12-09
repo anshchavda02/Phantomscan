@@ -174,7 +174,12 @@ class EngineHealthChecker:
         table.add_column("Detail", style="dim")
 
         for status in results.values():
-            icon = "[green][OK] Ready[/]" if status.available else "[red][FAIL] Unavailable[/]"
+            if status.available:
+                icon = "[green][OK] Ready[/]"
+            elif not status.critical and "Smart App Control" in status.detail:
+                icon = "[yellow][FALLBACK] Pure-Python[/]"
+            else:
+                icon = "[red][FAIL] Unavailable[/]"
             req = "[yellow]Required[/]" if status.critical else "Optional"
             table.add_row(status.name, icon, req, status.detail)
 

@@ -43,7 +43,8 @@ _IGNORED_PARAMS = frozenset({
     "br", "rs", "ee", "m", "width", "height", "size", "offset", "step", "tab",
     "sort", "order", "lang", "locale", "theme", "view", "mode", "version",
     "p", "pg", "year", "month", "day", "active", "ts", "utm_source", "utm_medium",
-    "utm_campaign", "category_id", "product_id",
+    "utm_campaign", "category_id", "product_id", "authuser", "client", "start",
+    "end", "num", "idx", "pos", "level", "lvl", "channel", "ref", "redirect",
 })
 
 _DATA_SIGNALS = frozenset({
@@ -248,7 +249,9 @@ class IDORDetector:
                                 "kind": kind,
                             })
 
-            # Check path patterns
+            # Check path patterns (skip client multi-account selectors like Google's /u/0/, /u/1/)
+            if re.search(r"/u/\d+(?:/|$)", parsed.path.lower()):
+                continue
             for pattern, kind in _ID_PATTERNS:
                 if kind.startswith("path_"):
                     match = re.search(pattern, parsed.path)
@@ -373,22 +376,31 @@ class IDORDetector:
         if "<html" not in lower and "<body" not in lower:
             return hits >= 1
 
-        # For explicit object parameters (artist, id, user_id, order_id, etc.) on HTML pages
-        if kind in ("param_id", "param_user_id", "param_order", "param_account", "param_artist", "param_cat", "param_pic", "param_aid", "param_doc", "param_invoice", "path_numeric", "path_uuid", "path_objectid"):
-            diff_lines = [
-                line[1:].strip().lower()
-                for line in difflib.unified_diff(
-                    baseline.splitlines(), test.splitlines(), lineterm=""
-                )
-                if line.startswith("+") and not line.startswith("+++")
-            ]
-            diff_text = " ".join(diff_lines)
-            diff_hits = sum(1 for s in _DATA_SIGNALS if s in diff_text)
-            if diff_hits >= 1:
-                return True
+        # Reject auth gates / login pages where unauthenticated /u/0 vs /u/1 both bounce to sign-in
+        if any(tok in lower for tok in ("accounts.google.com/v3/signin", "accounts.google.com/servicelogin", 'type="password"', "type='password'")):
             return False
 
-        # For generic parameters on HTML pages, require differential data and non-identical response
+        def _visible_lines(raw_html: str) -> list[str]:
+            stripped = re.sub(r"<script\b[^>]*>.*?</script>", "\n", raw_html, flags=re.S | re.I)
+            stripped = re.sub(r"<style\b[^>]*>.*?</style>", "\n", stripped, flags=re.S | re.I)
+            stripped = re.sub(r"<[^>]+>", "\n", stripped)
+            return [ln.strip().lower() for ln in stripped.splitlines() if ln.strip()]
+
+        base_vis = _visible_lines(baseline)
+        test_vis = _visible_lines(test)
+        diff_lines = [
+            line[1:].strip()
+            for line in difflib.unified_diff(base_vis, test_vis, lineterm="")
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        diff_text = " ".join(diff_lines)
+        diff_hits = sum(1 for s in _DATA_SIGNALS if s in diff_text)
+
+        # For explicit object parameters (artist, id, user_id, order_id, etc.) on HTML pages
+        if kind in ("param_id", "param_user_id", "param_order", "param_account", "param_artist", "param_cat", "param_pic", "param_aid", "param_doc", "param_invoice", "path_numeric", "path_uuid", "path_objectid"):
+            return diff_hits >= 1
+
+        # For generic parameters on HTML pages, require differential visible text and record signals
         if baseline == test:
             return False
 
@@ -400,6 +412,6 @@ class IDORDetector:
         if len_diff < 50:
             return False
 
-        return hits >= 3
+        return diff_hits >= 2
 
 

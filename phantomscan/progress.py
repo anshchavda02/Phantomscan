@@ -45,12 +45,19 @@ SCAN_MODULES = [
 
 
 class ScanProgressDisplay:
-    """Wraps a scan coroutine and displays real-time Rich progress feedback."""
+    """Wraps a scan coroutine and displays cleanly formatted Rich header and summary panels."""
 
-    def __init__(self, target: str, silent: bool = False) -> None:
+    def __init__(
+        self,
+        target: str,
+        silent: bool = False,
+        console: Console | None = None,
+        profile: str | None = None,
+    ) -> None:
         self._target = target
         self._silent = silent
-        self._console = Console()
+        self._console = console or Console()
+        self._profile = (profile or "").strip()
         self._start_time = time.time()
 
     def _make_progress(self) -> Progress:
@@ -65,7 +72,7 @@ class ScanProgressDisplay:
         )
 
     async def run_with_progress(self, scan_coro: Any) -> dict[str, Any]:
-        """Execute *scan_coro* while displaying a live progress bar.
+        """Execute *scan_coro* while displaying clean Rich status banners.
 
         Args:
             scan_coro: An awaitable that returns the final scan report dict.
@@ -76,49 +83,24 @@ class ScanProgressDisplay:
         if self._silent:
             return await scan_coro
 
+        phase_note = (
+            f"Profile: {self._profile} (40+ modules & verification stages)…"
+            if self._profile in ("deep", "deepscan", "advanced", "full", "owasp", "bug-bounty")
+            else f"Scanning {len(SCAN_MODULES)} core stages…"
+        )
         self._console.print()
         self._console.print(
             Panel(
                 f"[bold cyan]PhantomScan v{__version__}[/]  [dim]— Authorized Use Only —[/]\n"
                 f"[bold]Target:[/] [green]{self._target}[/]\n"
-                f"[dim]Scanning {len(SCAN_MODULES)} modules…[/]",
+                f"[dim]{phase_note}[/]",
                 border_style="cyan",
                 expand=False,
             )
         )
 
-        progress = self._make_progress()
-        task_id: TaskID = progress.add_task(
-            "[cyan]Initializing…[/]", total=len(SCAN_MODULES)
-        )
-
-        result: dict[str, Any] = {}
-        completed_modules: list[str] = []
-
-        async def _update_loop() -> None:
-            """Advance the progress bar label as modules complete."""
-            idx = 0
-            while idx < len(SCAN_MODULES):
-                await asyncio.sleep(0.25)
-                if len(completed_modules) > idx:
-                    idx = len(completed_modules)
-                    label = SCAN_MODULES[min(idx, len(SCAN_MODULES) - 1)]
-                    progress.update(task_id, advance=1, description=f"[cyan]{label}[/]")
-
-        with progress:
-            updater = asyncio.create_task(_update_loop())
-            try:
-                result = await scan_coro
-                # Advance remaining steps in one shot
-                remaining = len(SCAN_MODULES) - int(progress.tasks[0].completed)
-                if remaining > 0:
-                    progress.update(task_id, advance=remaining, description="[green]Complete[/]")
-            finally:
-                updater.cancel()
-                try:
-                    await updater
-                except asyncio.CancelledError:
-                    pass
+        # Let timed_step spinners own live terminal status so Rich Live renderers never collide
+        result = await scan_coro
 
         self._print_summary(result)
         return result

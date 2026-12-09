@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from phantomscan.http_client import RobustHTTPClient
@@ -69,6 +70,8 @@ class SSRFDetector:
         findings: list[dict[str, Any]] = []
         target = base_url.rstrip("/")
         url_params = self._find_url_params(target, observations)
+        module_timeout = float(kwargs.get("module_timeout", 40.0) or 40.0)
+        deadline = time.perf_counter() + max(5.0, module_timeout * 0.78)
 
         # Get baseline response for target page to avoid false positive matches on standard HTML
         baseline_body = ""
@@ -81,10 +84,14 @@ class SSRFDetector:
         sem = asyncio.Semaphore(10)
 
         async def test_one_param(param_info: dict[str, Any]) -> list[dict[str, Any]]:
+            if time.perf_counter() >= deadline:
+                return []
             url = param_info["url"]
             param = param_info["name"]
             res: list[dict[str, Any]] = []
             async with sem:
+                if time.perf_counter() >= deadline:
+                    return []
                 ep_baseline = baseline_body
                 try:
                     ep_resp = await self.http.get(url, retries=1)
@@ -94,14 +101,16 @@ class SSRFDetector:
                 meta_findings = await self._test_cloud_metadata(url, param, ep_baseline)
                 res.extend(meta_findings)
 
-                bypass_findings = await self._test_ssrf_bypass(url, param, ep_baseline)
-                res.extend(bypass_findings)
+                if time.perf_counter() < deadline:
+                    bypass_findings = await self._test_ssrf_bypass(url, param, ep_baseline, deadline=deadline)
+                    res.extend(bypass_findings)
 
-                oob_findings = await self._test_blind_ssrf(url, param)
-                res.extend(oob_findings)
+                if time.perf_counter() < deadline:
+                    oob_findings = await self._test_blind_ssrf(url, param)
+                    res.extend(oob_findings)
             return res
 
-        results = await asyncio.gather(*(test_one_param(p) for p in url_params[:15]), return_exceptions=True)
+        results = await asyncio.gather(*(test_one_param(p) for p in url_params[:10]), return_exceptions=True)
         for r in results:
             if isinstance(r, list):
                 findings.extend(r)
@@ -158,10 +167,12 @@ class SSRFDetector:
         return []
 
     async def _test_ssrf_bypass(
-        self, url: str, param: str, baseline_body: str
+        self, url: str, param: str, baseline_body: str, deadline: float | None = None
     ) -> list[dict[str, Any]]:
         findings: list[dict[str, Any]] = []
         for bypass_url in SSRF_BYPASS_PAYLOADS:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             try:
                 response = await self.http.get(
                     url, params={param: bypass_url},

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any, Optional
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
@@ -52,8 +53,8 @@ def _determine_context(payload: str, body: str) -> tuple[str, str]:
     if idx == -1:
         return "high", "html_body"
 
-    prefix = body[max(0, idx - 100):idx]
-    suffix = body[idx + len(payload):min(len(body), idx + len(payload) + 100)]
+    prefix = body[max(0, idx - 200):idx]
+    suffix = body[idx + len(payload):min(len(body), idx + len(payload) + 200)]
 
     # Check if reflected inside src="..." or href="..." attribute with javascript:
     if "javascript:" in payload.lower():
@@ -69,12 +70,49 @@ def _determine_context(payload: str, body: str) -> tuple[str, str]:
     if "<!--" in prefix and "-->" in suffix and "-->" not in prefix:
         return "info", "html_comment"
 
-    # Trapped inside script string literal without breakout
-    if "<script" in prefix.lower() and "</script>" in suffix.lower():
+    # Inside an HTML tag (<tag attr=...payload...>)
+    last_lt = body.rfind("<", 0, idx)
+    last_gt = body.rfind(">", 0, idx)
+    if last_lt > last_gt:
+        tag_prefix = body[last_lt:idx]
+        # Detect active HTML attribute quote context by scanning unescaped quotes before payload
+        quote_char: str | None = None
+        escaped = False
+        for ch in tag_prefix:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if quote_char is None and ch in ('"', "'"):
+                quote_char = ch
+            elif quote_char == ch:
+                quote_char = None
+
+        if quote_char == '"':
+            if '"' in payload:
+                return "high", "html_attribute"
+            return "info", "double_quoted_attribute"
+        if quote_char == "'":
+            if "'" in payload:
+                return "high", "html_attribute"
+            return "info", "single_quoted_attribute"
+        return "high", "html_attribute"
+
+    # Inside <script>...</script>
+    lower_pre = prefix.lower()
+    lower_suf = suffix.lower()
+    if "<script" in lower_pre and "</script>" in lower_suf and "</script>" not in lower_pre:
         in_double = prefix.count('"') % 2 == 1 and suffix.count('"') % 2 == 1 and '"' not in payload
         in_single = prefix.count("'") % 2 == 1 and suffix.count("'") % 2 == 1 and "'" not in payload
         if in_double or in_single:
             return "info", "script_string_literal"
+        return "high", "script_block"
+
+    # Plain HTML body text: bare quotes (' or ") without angle brackets cannot create tags or execute JS
+    if "<" not in payload and ">" not in payload:
+        return "info", "plain_text"
 
     return "high", "html_body"
 
@@ -111,36 +149,41 @@ class XSSScanner:
         target = base_url.rstrip("/")
         tested: set[str] = set()
 
-        targets = extract_injection_targets(observations, target, max_targets=40)
+        targets = extract_injection_targets(observations, target, max_targets=25)
+        module_timeout = float(kwargs.get("module_timeout", 50.0) or 50.0)
+        deadline = time.perf_counter() + max(8.0, module_timeout * 0.78)
 
         sem = asyncio.Semaphore(15)
 
         async def test_one_target(inj_target: InjectionTarget) -> dict[str, Any] | None:
+            if time.perf_counter() >= deadline:
+                return None
             key = inj_target.key
             if key in tested:
                 return None
             tested.add(key)
 
             async with sem:
-                return await self._test_reflection(inj_target, inj_target.param_name)
+                return await self._test_reflection(inj_target, inj_target.param_name, deadline=deadline)
 
         # Run parameter and form reflection tests concurrently
-        tasks = [test_one_target(t) for t in targets[:40]]
+        tasks = [test_one_target(t) for t in targets[:25]]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for res in results:
             if isinstance(res, dict):
                 findings.append(res)
 
-        # Run stored XSS testing on interactive forms
-        stored_findings = await self._test_stored_xss(observations, target)
-        findings.extend(stored_findings)
+        # Run stored XSS testing on interactive forms if within soft time budget
+        if time.perf_counter() < deadline:
+            stored_findings = await self._test_stored_xss(observations, target)
+            findings.extend(stored_findings)
 
         return findings
 
     # ── Reflected XSS testing ────────────────────────────────────────────────
 
     async def _test_reflection(
-        self, target: InjectionTarget | str, param_name: str
+        self, target: InjectionTarget | str, param_name: str, deadline: float | None = None
     ) -> Optional[dict[str, Any]]:
         """Test if *param_name* reflects input unencoded."""
         import aiohttp as _aiohttp
@@ -170,6 +213,8 @@ class XSSScanner:
             pass
 
         for payload in REFLECTED_PAYLOADS:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             try:
                 if isinstance(target, InjectionTarget) and target.method == "POST":
                     form_data = dict(target.hidden_fields)
